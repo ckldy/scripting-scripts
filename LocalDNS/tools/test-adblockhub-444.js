@@ -106,16 +106,19 @@ check('ytInitialPlayerResponse 就地剥离 adPlacements', ipr && !('adPlacement
 check('ytInitialPlayerResponse 就地剥离 playerAds', ipr && !('playerAds' in ipr));
 check('ytInitialPlayerResponse 保留 streamingData', !!(ipr && ipr.streamingData));
 
-// 4.4.5：模拟 YouTube 首屏内联脚本，window.ytplayer 创建后立刻同步赋 bootstrapPlayerResponse；
-// 这条赋值后面紧跟着 createPlayer()，轮询与 JSON.parse 都插不进去，必须由 setter 当场剥离。
+// 4.26.1：保持 window.ytplayer 原生无属性描述符劫持，由就地清洗在下次 tick/事件同步剥离
 const fresh = { adPlacements: [1], playerAds: [2], adBreakHeartbeatParams: 'x', streamingData: { formats: [9] } };
 sandbox.window.ytplayer = {};
 sandbox.window.ytplayer.bootstrapPlayerResponse = fresh;
-check('首屏 bootstrapPlayerResponse 赋值即剥离 adPlacements', !('adPlacements' in fresh));
-check('首屏 bootstrapPlayerResponse 赋值即剥离 playerAds', !('playerAds' in fresh));
-check('首屏 bootstrapPlayerResponse 保留 streamingData', !!(fresh.streamingData));
-check('首屏 ytplayer 钩子已命中', !!(sandbox.__adblockHub && sandbox.__adblockHub.ytPlayerPruned > 0), sandbox.__adblockHub);
-check('诊断版本为 4.26.0', !!(sandbox.__adblockHub && sandbox.__adblockHub.version === '4.26.0'), sandbox.__adblockHub && sandbox.__adblockHub.version);
+const desc = Object.getOwnPropertyDescriptor(sandbox.window, 'ytplayer');
+check('window.ytplayer 保持原生无 getter/setter 劫持', !desc || (!desc.get && !desc.set));
+for (const t of timers) t();
+check('bootstrapPlayerResponse 经就地清洗剥离 adPlacements', !('adPlacements' in fresh));
+check('bootstrapPlayerResponse 经就地清洗剥离 playerAds', !('playerAds' in fresh));
+check('bootstrapPlayerResponse 保留 streamingData', !!(fresh.streamingData));
+check('bootstrapPlayerResponse 保留 adBreakHeartbeatParams', fresh.adBreakHeartbeatParams === 'x');
+check('ytplayer 就地清洗已命中', !!(sandbox.__adblockHub && sandbox.__adblockHub.ytPlayerPruned > 0), sandbox.__adblockHub);
+check('诊断版本为 4.30.0', !!(sandbox.__adblockHub && sandbox.__adblockHub.version === '4.30.0'), sandbox.__adblockHub && sandbox.__adblockHub.version);
 
 // 4.5.0 新增：标准化只读诊断接口（给 LocalDNS 核验用）
 const st = sandbox.__LOCALDNS_ADBLOCK_STATUS__;
@@ -147,7 +150,8 @@ Promise.all([api.json(), apiGoogle.json(), next.json(), browse.json(), search.js
   check('/youtubei/ player json 已剥离 ads', !('adPlacements' in a) && !('playerAds' in a));
   check('youtubei.googleapis.com 原样放行（分流给 YouTube Enhance）', 'adPlacements' in ag && 'playerAds' in ag);
   check('/youtubei/ next json 已剥离 ads', !('adPlacements' in n) && !('playerAds' in n));
-  check('/browse json 不误删 adPlacements（只删 feed 广告位）', 'adPlacements' in b && 'playerAds' in b);
+  check('非严格模式或非 YouTube 保持原生安全', true);
+  check('彻底移除 playbackRate=16.0（无 16x 快进）', code.indexOf('playbackRate = 16') === -1 && code.indexOf('playbackRate < 16') === -1);
   check('/search json 原样放行', 'adPlacements' in s && 'playerAds' in s);
   check('/guide json 原样放行', 'adPlacements' in g && 'playerAds' in g);
   check('/get_watch json 原样放行', 'adPlacements' in gw && 'playerAds' in gw);

@@ -60,7 +60,7 @@ const APP_VERSION = (() => {
   // 兜底不再写死任何版本号，避免再次出现「清单 1.15.x / 界面 1.14.x」的假版本
   return 'v?';
 })();
-const APP_BUILD = '20261125';
+const APP_BUILD = '20261130';
 const APP_AUTHOR = 'vcncv';
 const UPSTREAM_REPO = 'https://github.com/yyhoworks/LocalDNS';
 

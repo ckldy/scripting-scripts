@@ -101,7 +101,7 @@ export class DnsResolver {
     }
   }
 
-  async resolve(queryBytes: Uint8Array, clientIp = '127.0.0.1'): Promise<Uint8Array> {
+  async resolve(queryBytes: Uint8Array, clientIp = '127.0.0.1', depth = 0): Promise<Uint8Array> {
     let query: DnsPacket;
     try {
       query = parseDnsPacket(queryBytes);
@@ -121,8 +121,8 @@ export class DnsResolver {
     const qtype = q.type;
     const cacheKey = `${domain}:${qtype}`;
 
-    // SingleFlight: coalesce identical concurrent queries
-    if (this.inFlightQueries.has(cacheKey)) {
+    // SingleFlight: only coalesce at top-level (depth === 0) so nested CNAME/DNS64 calls cannot deadlock on the parent in-flight promise.
+    if (depth === 0 && this.inFlightQueries.has(cacheKey)) {
       try {
         const inFlight = await this.inFlightQueries.get(cacheKey)!;
         const cloned = parseDnsPacket(inFlight);
@@ -133,7 +133,28 @@ export class DnsResolver {
       }
     }
 
-    const queryPromise = this.doResolve(query, queryBytes, domain, qtype, clientIp);
+    const RESOLVE_HARD_TIMEOUT_MS = 9500;
+    const runWithTimeout = async (): Promise<Uint8Array> => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          this.doResolve(query, queryBytes, domain, qtype, clientIp, false, depth),
+          new Promise<Uint8Array>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('resolve hard timeout')), RESOLVE_HARD_TIMEOUT_MS);
+          }),
+        ]);
+      } catch {
+        return serializeDnsPacket(createEmptyResponse(query, 2, 'SERVFAIL'));
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    if (depth > 0) {
+      return await runWithTimeout();
+    }
+
+    const queryPromise = runWithTimeout();
     this.inFlightQueries.set(cacheKey, queryPromise);
     try {
       return await queryPromise;
@@ -215,7 +236,8 @@ export class DnsResolver {
     domain: string,
     qtype: number,
     clientIp: string,
-    forceRefresh = false
+    forceRefresh = false,
+    depth = 0
   ): Promise<Uint8Array> {
     const startTime = Date.now();
     const traceId = generateTraceId();
@@ -282,14 +304,15 @@ export class DnsResolver {
       return serializeDnsPacket(resp);
     }
     if (localRec && localRec.kind === 'cname' && localRec.cnameTarget) {
-      // Return CNAME, then resolve the target for A/AAAA
+      // Return CNAME, then resolve the target for A/AAAA (guard against self-loop & deep CNAME chains)
       const resp = createEmptyResponse(query, 0, 'NOERROR');
       resp.answers = [...localRec.records];
-      if (qtype === 1 || qtype === 28) {
+      const targetDomain = cleanDomain(localRec.cnameTarget);
+      if ((qtype === 1 || qtype === 28) && targetDomain && targetDomain !== domain && depth < 4) {
         try {
-          const targetRes = await this.resolveName(localRec.cnameTarget, qtype, clientIp);
+          const targetRes = await this.resolveName(targetDomain, qtype, clientIp, depth + 1);
           for (const ip of targetRes.addresses) {
-            resp.answers.push({ name: localRec.cnameTarget, type: qtype, typeName: qtype === 28 ? 'AAAA' : 'A', class: 1, ttl: 300, data: ip });
+            resp.answers.push({ name: targetDomain, type: qtype, typeName: qtype === 28 ? 'AAAA' : 'A', class: 1, ttl: 300, data: ip });
           }
         } catch {}
       }
@@ -406,9 +429,9 @@ export class DnsResolver {
 
     // 9.2 DNS64 (AAAA NODATA -> synthesize from A)
     const dns64 = store.getDns64Config();
-    if (qtype === 28 && dns64.enabled && respPacket.answers.filter(a => a.type === 28).length === 0 && respPacket.rcode === 0) {
+    if (qtype === 28 && dns64.enabled && respPacket.answers.filter(a => a.type === 28).length === 0 && respPacket.rcode === 0 && depth < 4) {
       try {
-        const aRes = await this.resolveName(domain, 1, clientIp);
+        const aRes = await this.resolveName(domain, 1, clientIp, depth + 1);
         if (aRes.addresses.length) {
           const v6 = synthesizeAAAA(aRes.addresses, dns64.prefix);
           if (v6.length) {
@@ -422,9 +445,9 @@ export class DnsResolver {
     if (!fallbackVia) respPacket = await this.selectFastest(respPacket, qtype, speedCfg, actualQueryGroup);
 
     // 9.4 Dualstack selection (prefer IPv4 when clearly faster)
-    if (qtype === 28 && speedCfg.enabled && speedCfg.dualstackSelection && respPacket.answers.some(a => a.type === 28)) {
+    if (qtype === 28 && speedCfg.enabled && speedCfg.dualstackSelection && respPacket.answers.some(a => a.type === 28) && depth < 4) {
       try {
-        const aRes = await this.resolveName(domain, 1, clientIp);
+        const aRes = await this.resolveName(domain, 1, clientIp, depth + 1);
         if (aRes.addresses.length) {
           const v6ips = respPacket.answers.filter(a => a.type === 28).map(a => String(a.data));
           const v6rank = await SpeedChecker.get().rank(v6ips, speedCfg.mode, speedCfg.timeoutMs);
@@ -559,7 +582,7 @@ export class DnsResolver {
   }
 
   private groupTimeout(group: string): number {
-    return group === 'domestic' ? 2500 : 6000;
+    return group === 'domestic' ? 2500 : 4000;
   }
 
   private async queryUpstreamNodes(
@@ -704,7 +727,8 @@ export class DnsResolver {
   async resolveName(
     domain: string,
     qtype = 1,
-    clientIp = '127.0.0.1'
+    clientIp = '127.0.0.1',
+    depth = 0
   ): Promise<{ addresses: string[]; ttl: number; rcode: string; blocked: boolean; domainSet: string }> {
     const pureDomain = cleanDomain(domain);
     const dummyPacket: DnsPacket = {
@@ -713,7 +737,7 @@ export class DnsResolver {
       answers: [], authorities: [], additionals: [],
     };
     const queryBytes = serializeDnsPacket(dummyPacket);
-    const respBytes = await this.resolve(queryBytes, clientIp);
+    const respBytes = await this.resolve(queryBytes, clientIp, depth);
     const respPacket = parseDnsPacket(respBytes);
     const addresses = respPacket.answers.map(a => String(a.data)).filter(Boolean);
     const minTtl = respPacket.answers.length > 0 ? Math.min(...respPacket.answers.map(a => a.ttl || 300)) : 300;

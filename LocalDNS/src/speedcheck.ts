@@ -18,7 +18,10 @@ export class SpeedChecker {
 
   private cache = new Map<string, CacheItem>();
   private ttlMs = 60_000;         // reuse a measured RTT for 60s
-  private maxConcurrency = 8;     // node:net hard limit is 32 sockets per context
+  private maxConcurrency = 8;     // per-query concurrency
+  private globalMaxConcurrency = 12; // node:net hard limit is 32 sockets per context
+  private activeGlobalProbes = 0;
+  private globalWaitQueue: Array<() => void> = [];
   private failTtlMs = 15_000;     // remember unreachable for 15s
 
   static get(): SpeedChecker {
@@ -41,26 +44,50 @@ export class SpeedChecker {
     return ports;
   }
 
-  private measureTcp(ip: string, port: number, timeoutMs: number): Promise<number | null> {
+  private acquireProbeSlot(): Promise<void> {
+    if (this.activeGlobalProbes < this.globalMaxConcurrency) {
+      this.activeGlobalProbes++;
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
-      const start = Date.now();
-      let done = false;
-      let socket: any = null;
-      const finish = (rtt: number | null) => {
-        if (done) return;
-        done = true;
-        try { socket && socket.destroy(); } catch {}
-        resolve(rtt);
-      };
-      try {
-        socket = net.createConnection({ host: ip, port, noDelay: true });
-        socket.setTimeout(timeoutMs, () => finish(null));
-        socket.once('connect', () => finish(Date.now() - start));
-        socket.once('error', () => finish(null));
-      } catch {
-        finish(null);
-      }
+      this.globalWaitQueue.push(() => {
+        this.activeGlobalProbes++;
+        resolve();
+      });
     });
+  }
+
+  private releaseProbeSlot(): void {
+    this.activeGlobalProbes = Math.max(0, this.activeGlobalProbes - 1);
+    const next = this.globalWaitQueue.shift();
+    if (next) next();
+  }
+
+  private async measureTcp(ip: string, port: number, timeoutMs: number): Promise<number | null> {
+    await this.acquireProbeSlot();
+    try {
+      return await new Promise((resolve) => {
+        const start = Date.now();
+        let done = false;
+        let socket: any = null;
+        const finish = (rtt: number | null) => {
+          if (done) return;
+          done = true;
+          try { socket && socket.destroy(); } catch {}
+          resolve(rtt);
+        };
+        try {
+          socket = net.createConnection({ host: ip, port, noDelay: true });
+          socket.setTimeout(timeoutMs, () => finish(null));
+          socket.once('connect', () => finish(Date.now() - start));
+          socket.once('error', () => finish(null));
+        } catch {
+          finish(null);
+        }
+      });
+    } finally {
+      this.releaseProbeSlot();
+    }
   }
 
   /** Measure one IP; returns ms or null when unreachable. Cached. */

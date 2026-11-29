@@ -84,40 +84,54 @@ function run(hostname, hash = '', cookie = '') {
   vm.createContext(sandbox);
   vm.runInContext(SRC, sandbox, { timeout: 5000 });
 
-  // 首屏路径回归（memory §K / AdBlockHub 4.4.5 正解）：
-  // 页面是同步执行的 `window.ytplayer = {}` → `.bootstrapPlayerResponse = ytInitialPlayerResponse`
-  // → createPlayer()，中间没有任何宏任务。必须靠 setter 在赋值瞬间就剔干净。
+  // 保持 window.ytplayer 原生无 getter/setter 劫持，由 250ms 跟踪器就地清洗
   let firstScreen = { ran: false };
   try {
-    firstScreen = vm.runInContext(
-      '(function(){' +
-      '  window.ytplayer = {};' +
-      "  window.ytplayer.bootstrapPlayerResponse = {adPlacements:[{a:1}], playerAds:null, adBreakHeartbeatParams:'hb', streamingData:{formats:[1]}, playabilityStatus:{status:'OK'}};" +
-      '  var b = window.ytplayer.bootstrapPlayerResponse;' +
-      '  return { ran:true, ads:(b.adPlacements||[]).length, heartbeat:b.adBreakHeartbeatParams,' +
-      '           streaming:!!(b.streamingData && b.streamingData.formats),' +
-      '           status:b.playabilityStatus && b.playabilityStatus.status };' +
-      '})()',
-      sandbox
-    );
+    sandbox.ytplayer = {
+      bootstrapPlayerResponse: {
+        adPlacements: [{ a: 1 }],
+        playerAds: null,
+        adBreakHeartbeatParams: 'hb',
+        streamingData: { formats: [1] },
+        playabilityStatus: { status: 'OK' },
+      },
+    };
+    const t250 = timers.find((x) => x.ms === 250);
+    if (t250) t250.fn();
+    const b = sandbox.ytplayer.bootstrapPlayerResponse;
+    const d = Object.getOwnPropertyDescriptor(sandbox.window, 'ytplayer');
+    firstScreen = {
+      ran: true,
+      nativeProp: !d || (!d.get && !d.set),
+      ads: (b.adPlacements || []).length,
+      heartbeat: b.adBreakHeartbeatParams,
+      streaming: !!(b.streamingData && b.streamingData.formats),
+      status: b.playabilityStatus && b.playabilityStatus.status,
+    };
   } catch (e) {
     firstScreen = { ran: false, error: String(e) };
   }
 
-  // 追溯脱水回归（4.9.3）：脚本晚到（或 window.ytplayer 已被页面创建）时，
-  // 装钩子必须把「已经存进去的脏值」也剔掉，否则首屏贴片照播。
+  // 追溯脱水回归：window.ytplayer 已被页面创建时，经就地清洗也剥离掉脏值
   let retro = { ran: false };
   try {
-    retro = vm.runInContext(
-      '(function(){' +
-      "  window.ytplayer = { bootstrapPlayerResponse: {adPlacements:[{a:1}], adBreakHeartbeatParams:'hb', streamingData:{formats:[1]}, playabilityStatus:{status:'OK'}} };" +
-      '  var b = window.ytplayer.bootstrapPlayerResponse;' +
-      '  return { ran:true, ads:(b.adPlacements||[]).length,' +
-      '           streaming:!!(b.streamingData && b.streamingData.formats),' +
-      '           status:b.playabilityStatus && b.playabilityStatus.status };' +
-      '})()',
-      sandbox
-    );
+    sandbox.ytplayer = {
+      bootstrapPlayerResponse: {
+        adPlacements: [{ a: 1 }],
+        adBreakHeartbeatParams: 'hb',
+        streamingData: { formats: [1] },
+        playabilityStatus: { status: 'OK' },
+      },
+    };
+    const t250 = timers.find((x) => x.ms === 250);
+    if (t250) t250.fn();
+    const b = sandbox.ytplayer.bootstrapPlayerResponse;
+    retro = {
+      ran: true,
+      ads: (b.adPlacements || []).length,
+      streaming: !!(b.streamingData && b.streamingData.formats),
+      status: b.playabilityStatus && b.playabilityStatus.status,
+    };
   } catch (e) {
     retro = { ran: false, error: String(e) };
   }
@@ -155,6 +169,7 @@ function run(hostname, hash = '', cookie = '') {
     firstScreen,
     retro,
     cssHasScrollFix: css.includes('html, body, html.fixbody'),
+    cssHasFixbodyOnly: css.includes('html.fixbody, body.fixbody'),
     cssHasAdSelectors: css.includes('ytd-ad-slot-renderer'),
     adProviderOverridden: (() => {
       try { return typeof sandbox.AdProvider === 'object' && sandbox.AdProvider !== undefined; } catch (_) { return false; }
@@ -187,16 +202,15 @@ check('YouTube：不注入全局滚动 CSS', yt.cssHasScrollFix === false);
 check('YouTube：仍注入广告组件 CSS', yt.cssHasAdSelectors === true);
 check('YouTube：不改写 AdProvider', yt.adProviderOverridden === false);
 check('YouTube：不改写 adsbygoogle', yt.adsbygoogleStubbed === false);
-check('普通站点：注入滚动 CSS', web.cssHasScrollFix === true);
+check('普通站点：不改写全局 html/body 布局（仅 .fixbody）', web.cssHasScrollFix === false && web.cssHasFixbodyOnly === true);
 check('普通站点：改写 AdProvider', web.adProviderOverridden === true);
 // adsbygoogle 是普通赋值，这个 runtime 的 vm 不镜像，无法断言（浏览器里必然生效）
 check('YouTube 与普通站点行为不同', yt.adProviderOverridden !== web.adProviderOverridden);
-check('版本号 4.26.0', yt.status && yt.status.version === '4.26.0');
-check('贴片：默认开启 16x/自动跳过兜底（#adhub-noskip 可关）',
-  /const AD_AUTOSKIP = \(\(\) => \{[\s\S]{0,600}?return true;/.test(SRC) &&
-    SRC.indexOf('adhub-noskip') !== -1);
-check('贴片：seek 默认开启瞬跳（FadBlock 秒杀方案）',
-  SRC.indexOf('AD_SEEK_END') !== -1 && SRC.indexOf('adhub-noseek') !== -1);
+check('版本号 4.30.0', yt.status && yt.status.version === '4.30.0');
+check('贴片：彻底移除 16x 快进（无 playbackRate 改写）',
+  SRC.indexOf('playbackRate = 16') === -1 && SRC.indexOf('playbackRate < 16') === -1);
+check('贴片：安全 seek 默认开启（仅 duration <= 600 且 readyState >= 2 时瞬跳）',
+  SRC.indexOf('AD_SEEK_END') !== -1 && SRC.indexOf('adhub-noseek') !== -1 && SRC.indexOf('d <= 600') !== -1);
 check('贴片：adFastTick 自动静音',
   /adFastTick[\s\S]{0,1200}?\.muted\s*=/.test(SRC));
 check('贴片：诊断计数进信标（远程能看出是哪条判据命中）',
@@ -206,7 +220,7 @@ check('贴片：50ms 轮询（fadblock 极速方案）',
   SRC.indexOf('const AD_TICK_MS = 50') !== -1 && SRC.indexOf('installAdFastWatcher') !== -1);
 check('贴片：用 .video-stream 取播放元素',
   SRC.indexOf('video.video-stream') !== -1);
-check('广告：每条广告都重新压 16x（不再只设一次）', SRC.indexOf('playbackRate < 16') !== -1);
+check('Promise：绝不全局劫持 Promise.prototype.then', SRC.indexOf('Promise.prototype.then =') === -1);
 check('广告：按 src+duration 记账与安全保护',
   SRC.indexOf('adSeekedKey') !== -1);
 const adStateBody = (SRC.split('function onAdState')[1] || '').split('function installAdSkipObserver')[0];
@@ -229,24 +243,24 @@ check('反广告墙：有专门的拆除函数', /function ytKillEnforcement\(\)
 check('反广告墙：不再裸删', !/if \(dialog\) dialog\.remove\(\)/.test(SRC));
 check('反广告墙：关掉 openPopupConfig 弹窗开关', /openPopupConfig/.test(SRC) && /supportedPopups/.test(SRC));
 check('反广告墙：CSS 隐藏墙卡片', /ytd-enforcement-message-view-model,/.test(SRC.split('const PURE_AD_CSS')[1] || ''));
-check('默认：剥离模式剥离 player 广告排期解除黑窗缓冲死锁',
+check('默认：中和 player 广告排期解除 doubleclick REJECT 黑屏死锁（并保留 streamingData）',
   yt.spa && yt.spa.ads === 0 && yt.spa.streaming === true && yt.spa.status === 'OK');
 check('#adhub-raw：保留原始 player 响应（对比回退开关）',
   ytRaw.spa && ytRaw.spa.ads === 1);
-check('#adhub-strict：强制剥离 player 广告',
+check('#adhub-strict：剥离 player 广告',
   ytStrict.spa && ytStrict.spa.ads === 0);
-check('首屏：剥离排期并保证 streamingData / playabilityStatus 保留',
-  yt.firstScreen.ran && yt.firstScreen.streaming === true && yt.firstScreen.status === 'OK');
-check('首屏 #adhub-strict：setter 赋值瞬间剥离广告',
-  ytStrict.firstScreen.ran && ytStrict.firstScreen.ads === 0);
+check('首屏：剥离广告并保留 streamingData / playabilityStatus',
+  yt.firstScreen.ran && yt.firstScreen.ads === 0 && yt.firstScreen.streaming === true && yt.firstScreen.status === 'OK');
+check('首屏 #adhub-strict：就地剥离广告且保持 window.ytplayer 原生',
+  ytStrict.firstScreen.ran && ytStrict.firstScreen.ads === 0 && ytStrict.firstScreen.nativeProp === true);
 check('追溯 #adhub-strict：同样剥离广告', ytStrict.retro.ran && ytStrict.retro.ads === 0);
 check('追溯：streamingData / playabilityStatus 保留',
   yt.retro.ran && yt.retro.streaming === true && yt.retro.status === 'OK');
 check('首屏：非 YouTube 不装 setter',
   web.firstScreen.ran === false || web.firstScreen.ads !== 0);
 check('默认：streamingData/playabilityStatus 保留', yt.spa && yt.spa.streaming === true && yt.spa.status === 'OK');
-check('已登录态同样剥离 player 广告排期且保持 streamingData 保留',
-  ytLoggedIn.spa && ytLoggedIn.spa.ads === 0 && ytLoggedIn.firstScreen.ads === 0 && ytLoggedIn.spa.streaming === true);
+check('已登录态同样中和排期且保持 adBreakHeartbeatParams 与 streamingData 完整',
+  ytLoggedIn.spa && ytLoggedIn.spa.ads === 0 && ytLoggedIn.firstScreen.ads === 0 && ytLoggedIn.spa.heartbeat === true && ytLoggedIn.spa.streaming === true);
 check('默认 playback=off', ytFast.status !== null && yt.status.hooks && yt.status.hooks.jsonPatched === true);
 check('#adhub-off 一键停用：不注入任何东西', !(ytOff.status && ytOff.status.version) && ytOff.cssHasAdSelectors === false && ytOff.spa.ran === false);
 

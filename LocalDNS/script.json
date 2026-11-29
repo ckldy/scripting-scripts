@@ -2,7 +2,7 @@
   "name": "LocalDNS",
   "icon": "shield.lefthalf.filled",
   "color": "#6366f1",
-  "version": "1.15.34",
+  "version": "1.15.37",
   "author": "vcncv",
-  "description": "本地 DNS 与安全服务系统，v1.15.34 解决播放 403 Forbidden 终局问题：1) 抓包实证 01:29:19 videoplayback 失败根因：auto-hd 强行改写媒体流 itag 参数，导致 Google Video 的 HMAC 签名 (sig) 失效，服务端直接拒流返回 HTTP 403 Forbidden（readyState=0 零字节无法播放）；2) 彻底排除破坏签名的 auto-hd 与 init，保留真正负责去广告的 response.jsc 与 ump.jsc，*.googlevideo.com 保持在 MITM，媒体流签名 100% 合法，Google Video 正常下发视频数据；构建号 20261128。"
+  "description": "本地 DNS 与安全服务系统，v1.15.37 彻底解决后台运行假活挂起与 Surge 节点引导死锁：1) ProcessGuardian 校验 HttpServer/HTTPS 9443 真实运行态并接入 /health 环回探活，连续失败自动清理定时器并原地重建端口；2) SurgeService.refreshProxyBootstrapHosts 支持从 [Proxy Group] policy-path 外部订阅自动提取全部代理节点域名写入 proxy_bootstrap，解除「节点域名↔境外 DoH」死锁；3) DnsResolver 为 SingleFlight 增加 9.5s 硬超时、CNAME 深度与环路保护并收紧境外超时；4) /dns-query 补全 Content-Length 与 Connection: close，SpeedChecker 增加全局并发信号量；构建号 20261130。"
 }

@@ -75,6 +75,7 @@ export class LocalDnsServer {
   private httpsPort = 9443;
   private isRunning = false;
   private isHttpsActive = false;
+  private bootstrapTimer: ReturnType<typeof setInterval> | null = null;
 
   private constructor() {}
 
@@ -101,13 +102,50 @@ export class LocalDnsServer {
     return this.isHttpsActive;
   }
 
+  /**
+   * 真实运行态检查：不仅看内存标志，也核验底层 HttpServer 实例状态。
+   * iOS 后台挂起恢复或接口变化后，socket 可能失效但 this.isRunning 仍为 true。
+   */
+  isHealthy(): boolean {
+    if (!this.isRunning || !this.httpServer) return false;
+    if (this.httpServer.state !== 'running') return false;
+    const p12Path = Path.join(Script.directory, 'cert/server.p12');
+    if (FileManager.existsSync(p12Path)) {
+      if (!this.httpsServer || this.httpsServer.state !== 'running') return false;
+    }
+    return true;
+  }
+
+  /**
+   * 本机环回轻量探活：实际向当前 HTTP 端口发一次 /health 请求，识别底层 accept 假死。
+   */
+  async probeLoopbackHealth(timeoutMs = 1500): Promise<boolean> {
+    if (!this.isHealthy()) return false;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const resp = await fetch(`http://127.0.0.1:${this.port}/health`, {
+        method: 'GET',
+        signal: ctrl.signal,
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   getProtocol(): 'http' {
     return 'http';
   }
 
   start(port = 9099): { success: boolean; port: number; httpsPort: number; error?: string } {
-    if (this.isRunning && this.httpServer) {
+    if (this.isHealthy()) {
       return { success: true, port: this.port, httpsPort: this.httpsPort };
+    }
+    if (this.httpServer || this.httpsServer || this.isRunning) {
+      this.stop();
     }
 
     this.port = port;
@@ -166,7 +204,11 @@ export class LocalDnsServer {
       });
       SurgeService.get().refreshProxyBootstrapHosts().catch(() => {});
       // 60s 一次：Surge 刚启动、节点还在连接时，尽快学会节点域名（本地 GET，开销可忽略）
-      setInterval(() => {
+      if (this.bootstrapTimer) {
+        clearInterval(this.bootstrapTimer);
+        this.bootstrapTimer = null;
+      }
+      this.bootstrapTimer = setInterval(() => {
         SurgeService.get().refreshProxyBootstrapHosts().catch(() => {});
       }, 60 * 1000);
     } catch (e) {
@@ -254,6 +296,10 @@ export class LocalDnsServer {
   }
 
   stop(): void {
+    if (this.bootstrapTimer) {
+      clearInterval(this.bootstrapTimer);
+      this.bootstrapTimer = null;
+    }
     if (this.httpServer) {
       try { this.httpServer.stop(); } catch {}
       this.httpServer = null;
@@ -283,6 +329,11 @@ export class LocalDnsServer {
 
       const path = req.path;
       const method = req.method.toUpperCase();
+
+      // Lightweight loopback health probe (zero SQLite/stats overhead)
+      if (path === '/health' && method === 'GET') {
+        return textResponse('ok', 200);
+      }
 
       // Native Apple Encrypted DNS configuration profile endpoint: /localdns.mobileconfig
       if ((path === '/localdns.mobileconfig' || path === '/apple-dns.mobileconfig') && method === 'GET') {
@@ -438,6 +489,10 @@ export class LocalDnsServer {
     });
 
     // Explicit async route registrations to guarantee 100% routing match across Swifter engines
+    server.registerAsyncHandler('/health', async () => {
+      return textResponse('ok', 200);
+    });
+
     server.registerAsyncHandler('/dns-query', async (req: HttpRequest) => {
       if (req.method === 'OPTIONS') {
         return HttpResponse.raw(204, 'No Content', {
@@ -536,10 +591,10 @@ export class LocalDnsServer {
       return HttpResponse.raw(200, 'OK', {
         headers: {
           'Content-Type': 'application/dns-message',
+          'Content-Length': String(respBytes.length),
           'Access-Control-Allow-Origin': '*',
           'Cache-Control': 'max-age=300',
-          'Connection': 'keep-alive',
-          'Keep-Alive': 'timeout=60, max=1000',
+          'Connection': 'close',
         },
         body: respData,
       });

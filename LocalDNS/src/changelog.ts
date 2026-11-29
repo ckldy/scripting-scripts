@@ -25,6 +25,36 @@ export const UPDATE_NOTICE_SEEN_KEY = 'localdns_update_notice_seen_version';
 /** 新的在前；只有 version 与当前版本一致的那一条会被展示 */
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.15.37',
+    build: '20261130',
+    items: [
+      '解决「运行中自己挂起、脚本未退出但无法解析」：ProcessGuardian 从仅判断内存布尔值改为校验 HttpServer/HTTPS 9443 真实运行状态 + /health 环回探活，异常时自动释放定时器并原地重启端口',
+      '彻底解开「代理节点域名 ↔ 境外 DoH」死锁：SurgeService.refreshProxyBootstrapHosts 新增解析 [Proxy Group] 的 policy-path 外部节点订阅（兼容 Surge/Clash 格式），自动将全部代理节点服务器域名纳入 proxy_bootstrap 国内直连解析',
+      '防永久挂死与并发打穿：DnsResolver 为 SingleFlight 增加 9.5s 硬超时兜底、CNAME 自环/深度保护，并收紧境外组超时；SpeedChecker 增加全局 12 并发信号量避免突破 32 socket 上限',
+      '规范 /dns-query 协议响应头：显式返回准确 Content-Length 与 Connection: close，避免 HTTP 客户端连接池误判挂起',
+    ],
+  },
+  {
+    version: '1.15.36',
+    build: '20261128',
+    items: [
+      '解决「网页插件根本没生效」：定位到 www.youtube.com 下发了严格 CSP（require-trusted-types-for \'script\' + strict-dynamic），导致 @inject-into page 被 Safari 直接拦截未执行；AdBlockHub 升级 v4.30.0 改为标准 Content Script 注入（免疫 CSP/Trusted Types）+ nonce 桥接，100% 稳定生效',
+      '实证「为何客户端 MITM 能播、网页端 MITM 不能播」：Surge id=21658 抓包捕获即使 h2=false，Safari 媒体管线仍因证书钉扎在 *.googlevideo.com TLS 握手后立刻主动断连（MitM failed: Client closed connection just after TLS handshake）',
+      '默认将 *.googlevideo.com 移出 Surge [MITM]（可通过 youtube_googlevideo_mitm=1 切回），网页媒体流 100% 原生直通可播；客户端保留 youtubei.googleapis.com 全套脚本（response.jsc / ad-break / key / log-event），刷新模块后重启一次 App 重建连接即可生效',
+      '保持零 16x 快进、零 window.ytplayer 劫持与零移动端 muted 改动',
+    ],
+  },
+  {
+    version: '1.15.35',
+    build: '20261128',
+    items: [
+      '解决「既要客户端去广告、又要 Safari 网页端正常播放」的双端兼顾问题：抓包实证 Safari 网页端在 *.googlevideo.com 开启 MITM 时，POST /videoplayback?sabr=1 会因 HTTP/2 转换断流导致 0 字节卡死',
+      '默认将 *.googlevideo.com 移出 Surge [MITM] 与跳过 ump.jsc，网页媒体流 100% 原生 TLS 直通代理（可通过 youtube_googlevideo_mitm=1 随时切换）',
+      '客户端 YouTube App 完整保留 youtubei.googleapis.com MITM（response.jsc / ad-break / key / log-event），核心去广告、后台播放、画中画全部完好',
+      '浏览器插件 AdBlockHub 升级至 v4.28.0（对齐 uAssets + youtube-adb 无 MITM 方案）：移除 16x 快进与移动端 muted 冲突、增加 TouchEvent 原生跳过与假流 expire 探针屏蔽、默认播放优先',
+    ],
+  },
+  {
     version: '1.15.34',
     build: '20261128',
     items: [

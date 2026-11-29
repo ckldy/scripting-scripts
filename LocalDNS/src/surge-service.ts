@@ -83,15 +83,12 @@ export const MITM_ALWAYS_REQUIRED: string[] = [
 ];
 
 /**
- * 媒体流证书钉扎名单（2026-11-27 策略切换记录）
+ * 媒体流证书钉扎名单（2026-11-28 双端兼顾策略切换记录）
  *
- * 当前生效策略：**客户端优先**——googlevideo 保留 MITM，
- * youtube.enhance.ump / init / auto-hd 三个流内脚本才有附着点。
- * 网页端去广告交给 Safari 用户脚本 AdBlockHub（document-start 页面内 hook，不依赖 MITM）。
- *
- * 历史证据：googlevideo 被 MITM 时，Safari 媒体栈有概率因证书钉扎断连
- *（日志 `MITM failed. Client closed connection just after TLS handshake`，bytes 0/0）。
- * 若哪天网页播放优先，在 narrowMitmHosts 里把 googlevideo 从保留分支改到 dropped 即可。
+ * 当前默认策略：**网页与客户端并存安全模式（2026-11-28 实证终局）**——
+ * - Surge `id=21658` 抓包铁证：无论 `h2` 开关与否，只要 `*.googlevideo.com` 在 `[MITM]` 中，Safari 媒体管线在 TLS 握手后必然因证书钉扎断开（`Client closed connection just after TLS handshake, it might because of certificate pinning`）；
+ * - 因此默认将 `*.googlevideo.com` 移出 `[MITM]`（同步跳过 `ump.jsc`，如需仅保客户端强开 UMP 可设 `youtube_googlevideo_mitm=1`），确保 Safari 网页端 100% 原生直通可播放，配合 `AdBlockHub v4.30.0`（Content Script 绕过 CSP）独立去广告；
+ * - 客户端 YouTube iOS App 完整保留 `youtubei.googleapis.com` MITM 与 `response.jsc`、`ad-break`、`key`、`log-event`（需在模块更新后重启一次 App 重建连接）。
  */
 export const MITM_PINNING_SENSITIVE: string[] = ['googlevideo.com'];
 
@@ -147,9 +144,11 @@ export function isMitmHostReferenced(host: string, haystack: string): boolean {
  */
 export function narrowMitmHosts(
   hosts: Iterable<string>,
-  haystack: string
+  haystack: string,
+  options: { includeGooglevideo?: boolean } = {}
 ): { kept: string[]; dropped: string[] } {
   const always = new Set(MITM_ALWAYS_REQUIRED);
+  const includeGooglevideo = Boolean(options.includeGooglevideo);
   const kept: string[] = [];
   const dropped: string[] = [];
   for (const raw of hosts) {
@@ -161,7 +160,15 @@ export function narrowMitmHosts(
       continue;
     }
     const bare = h.replace(/^[-*]+\.?/, '').toLowerCase();
-    if (always.has(bare) || bare.endsWith('googlevideo.com')) {
+    if (bare === 'googlevideo.com' || bare.endsWith('.googlevideo.com')) {
+      if (includeGooglevideo) {
+        kept.push(h);
+      } else {
+        dropped.push(h);
+      }
+      continue;
+    }
+    if (always.has(bare)) {
       kept.push(h);
       continue;
     }
@@ -392,6 +399,8 @@ export class SurgeService {
   private syncTimer: any = null;
   // 节点引导集更新回调（由 server 注入 DiversionEngine.reloadLocalRules）
   private proxyHostsListener: (() => void) | null = null;
+  private lastPolicyPathFetchAt = 0;
+  private cachedPolicyPathHosts: string[] = [];
 
   public static get(): SurgeService {
     if (!SurgeService.instance) {
@@ -1060,14 +1069,22 @@ export class SurgeService {
     const httpRules = await this.db.getActiveHttpRules();
     const genSettings = await this.db.getActiveGeneralSettings();
 
-    // App 端 YouTube Enhance 必需 MITM 域名（App 端点 + 媒体流；网页端交由浏览器插件，不进 Surge MITM）
+    // 网页 + 客户端并存安全策略（2026-11-28 id=21658 实证）：
+    // Safari 媒体管线对 *.googlevideo.com 有证书钉扎校验，进 MITM 必断连，故默认移出 *.googlevideo.com MITM；
+    // 客户端保留 youtubei.googleapis.com 全套脚本（response/ad-break/key/log-event），如仅用客户端且需 UMP 可设 youtube_googlevideo_mitm=1。
+    const mitmGooglevideo = (await this.db.getOptimizationFlag('youtube_googlevideo_mitm', '0')) === '1';
+
+    // App 端 YouTube Enhance 核心 MITM 域名（网页端交由浏览器插件，不进 Surge MITM）
     const mitmSet = new Set<string>(mitmHosts);
     mitmSet.add('youtubei.googleapis.com');
     const hasYtEnhance = httpRules.some(
       (r) => r.rule_type === 'script' && (r.script_name || '').startsWith('youtube.enhance.')
     );
-    if (hasYtEnhance) {
+    if (hasYtEnhance && mitmGooglevideo) {
       mitmSet.add('*.googlevideo.com');
+    } else {
+      mitmSet.delete('*.googlevideo.com');
+      mitmSet.delete('googlevideo.com');
     }
     mitmSet.delete('youtube.com');
     mitmSet.delete('www.youtube.com');
@@ -1084,7 +1101,7 @@ export class SurgeService {
       (r) => !(r.rule_type === 'rewrite' && isYoutubeWebAdRewrite(r.pattern))
     );
     const mitmRefHaystack = buildMitmReferenceHaystack(filteredRulesForHaystack);
-    const narrowedMitm = narrowMitmHosts(mitmSet, mitmRefHaystack);
+    const narrowedMitm = narrowMitmHosts(mitmSet, mitmRefHaystack, { includeGooglevideo: mitmGooglevideo });
     if (narrowedMitm.dropped.length > 0) {
       console.log(
         `[compile] MITM 收敛：保留 ${narrowedMitm.kept.length} 个，跳过 ${narrowedMitm.dropped.length} 个无脚本引用的解密域`
@@ -1252,10 +1269,13 @@ export class SurgeService {
           continue;
         }
 
-        // 关键防护：youtube.enhance.auto-hd 强行改写 videoplayback 的 itag/URL 参数，
-        // 破坏了 Google Video 对 sparams 的 HMAC 加密签名 (sig)，导致服务端直接报错 HTTP 403 Forbidden 并掐断视频流。
-        // auto-hd 完全不具备去广告功能，排除它可确保所有视频分片以原生合法签名直通，彻底终结 403 播放失败！
-        if (sc.script_name === 'youtube.enhance.auto-hd' || sc.script_name === 'youtube.enhance.init') {
+        // 关键防护：youtube.enhance.auto-hd / init 会篡改媒体流签名导致 403；
+        // 当 *.googlevideo.com 移出 MITM（默认双端兼顾模式）时同步跳过 youtube.enhance.ump，确保媒体流 100% 原生直通代理。
+        if (
+          sc.script_name === 'youtube.enhance.auto-hd' ||
+          sc.script_name === 'youtube.enhance.init' ||
+          (!mitmGooglevideo && sc.script_name === 'youtube.enhance.ump')
+        ) {
           continue;
         }
 
@@ -1490,26 +1510,76 @@ export class SurgeService {
     return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/.test(raw);
   }
 
-  /** 从 profile 文本的 [Proxy] 段抽取节点服务器主机名（type, host, port, ... 的第 2 项） */
-  private extractProxyHostsFromProfile(text: string): string[] {
+  /** 从 profile 文本或纯 policy-path 节点列表抽取节点服务器主机名（type, host, port, ...） */
+  private extractProxyHostsFromProfile(text: string, allowNoSection = false): string[] {
     const found = new Set<string>();
-    let inProxy = false;
+    const groupTypes = new Set(['select', 'url-test', 'fallback', 'load-balance', 'smart', 'subnet', 'ssid']);
+    let currentSection = '';
+    let hasSectionHeaders = false;
     for (const rawLine of text.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line) continue;
       if (line.startsWith('[')) {
-        inProxy = line.toLowerCase() === '[proxy]';
+        hasSectionHeaders = true;
+        currentSection = line.toLowerCase();
         continue;
       }
-      if (!inProxy || line.startsWith('#') || line.startsWith('//')) continue;
+      if (line.startsWith('#') || line.startsWith('//')) continue;
+      const inTargetSection = currentSection === '[proxy]' || (!hasSectionHeaders && allowNoSection);
+      if (!inTargetSection) continue;
       const eq = line.indexOf('=');
       if (eq < 0) continue;
       const parts = line.slice(eq + 1).split(',');
       if (parts.length < 2) continue;
+      const proxyType = parts[0].trim().toLowerCase();
+      if (groupTypes.has(proxyType)) continue;
+      // 若无 [Proxy] 段头，要求第 3 段为端口数字（或存在 sni），防止误伤普通配置键值
+      if (!hasSectionHeaders && allowNoSection) {
+        const maybePort = (parts[2] || '').trim();
+        if (!/^\d{1,5}$/.test(maybePort)) continue;
+      }
       const host = parts[1].trim().toLowerCase().replace(/^"|"$/g, '');
       if (this.isNodeHostname(host)) found.add(host);
     }
     return Array.from(found);
+  }
+
+  /** 从订阅原文提取节点服务器域名（兼容 Surge 节点列表与 Clash YAML proxies 的 server 字段） */
+  private extractProxyHostsFromSubscription(text: string): string[] {
+    const found = new Set<string>(this.extractProxyHostsFromProfile(text, true));
+    // Clash YAML: 仅匹配独立键名 `server:`（排除 nameserver: / fallback-filter 等）
+    const yamlMatches = text.match(/(?:^|[\s,{])server\s*:\s*["']?([a-zA-Z0-9.-]+)["']?/gm);
+    if (yamlMatches) {
+      for (const m of yamlMatches) {
+        const idx = m.lastIndexOf(':');
+        if (idx < 0) continue;
+        const host = m.slice(idx + 1).trim().replace(/^["']|["']$/g, '').toLowerCase();
+        if (this.isNodeHostname(host)) found.add(host);
+      }
+    }
+    return Array.from(found);
+  }
+
+  /** 从 profile 文本的 [Proxy Group] 段抽取外部订阅 policy-path URL */
+  private extractPolicyPathUrls(text: string): string[] {
+    const urls = new Set<string>();
+    let inGroup = false;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+      if (line.startsWith('[')) {
+        inGroup = line.toLowerCase() === '[proxy group]';
+        continue;
+      }
+      if (!inGroup) continue;
+      const matches = line.match(/policy-path\s*=\s*(https?:\/\/[^\s,]+)/gi);
+      if (!matches) continue;
+      for (const m of matches) {
+        const u = m.replace(/^policy-path\s*=\s*/i, '').trim().replace(/^"|"$/g, '');
+        if (u) urls.add(u);
+      }
+    }
+    return Array.from(urls);
   }
 
   /**
@@ -1517,10 +1587,10 @@ export class SurgeService {
    * 这些域名必须能在隧道建立之前就用国内 DNS 解析出来，
    * 否则「要连节点 → 先解析节点域名 → 解析要经隧道 → 隧道要连节点」会互相卡死。
    *
-   * 数据源：
-   *  - Surge 5 /v1/proxies：直接给每个策略的 host/server/address（最优）；
-   *  - Surge 6（实测 6.100.0）删了 /v1/proxies（404 unknown path），/v1/policies 只回策略名，
-   *    因此退化为「从策略名里抽主机名」（如「德国-fk.vcncv.com」→ fk.vcncv.com）。
+   * 数据源（全量合并，不因某一项命中就跳过其余项）：
+   *  - Surge 5 /v1/proxies：直接给每个策略的 host/server/address；
+   *  - Surge 6 /v1/profiles/current?sensitive=1：[Proxy] 段手写节点 + [Proxy Group] policy-path 外部订阅节点；
+   *  - 兜底 /v1/policies：从策略名里抽主机名。
    */
   public async refreshProxyBootstrapHosts(): Promise<{
     ok: boolean;
@@ -1529,7 +1599,7 @@ export class SurgeService {
     error?: string;
   }> {
     const hosts = new Set<string>();
-    let source = '';
+    const sources: string[] = [];
 
     const detailed = await this.callSurgeApi('/v1/proxies');
     if (detailed.ok && detailed.data && typeof detailed.data === 'object') {
@@ -1537,23 +1607,77 @@ export class SurgeService {
         detailed.data.proxies && typeof detailed.data.proxies === 'object'
           ? detailed.data.proxies
           : detailed.data;
+      let count = 0;
       for (const info of Object.values<any>(proxies)) {
         const raw = String(info?.host ?? info?.server ?? info?.address ?? '')
           .trim()
           .toLowerCase();
-        if (this.isNodeHostname(raw)) hosts.add(raw);
+        if (this.isNodeHostname(raw)) {
+          hosts.add(raw);
+          count++;
+        }
       }
-      if (hosts.size > 0) source = 'proxies';
+      if (count > 0) sources.push('proxies');
     }
 
-    if (hosts.size === 0) {
-      // Surge 6 只暴露敏感字段全遮的 [Proxy]，必须 sensitive=1 才能看到真实主机名。
-      // 这里只抽取第 2 个字段（host），其它字段（含密码）读完即丢，不落盘不打日志。
-      const profileRes = await this.callSurgeApi('/v1/profiles/current?sensitive=1');
-      const profileText = (profileRes.data as any)?.profile;
-      if (profileRes.ok && typeof profileText === 'string') {
-        for (const h of this.extractProxyHostsFromProfile(profileText)) hosts.add(h);
-        if (hosts.size > 0) source = 'profile';
+    // Surge 6 只暴露敏感字段全遮的 [Proxy]，必须 sensitive=1 才能看到真实主机名。
+    // 这里只抽取第 2 个字段（host）与 policy-path 节点 host，其它字段（含密码）读完即丢，不落盘不打日志。
+    const profileRes = await this.callSurgeApi('/v1/profiles/current?sensitive=1');
+    const profileText = (profileRes.data as any)?.profile;
+    if (profileRes.ok && typeof profileText === 'string') {
+      const localHosts = this.extractProxyHostsFromProfile(profileText, false);
+      for (const h of localHosts) hosts.add(h);
+      if (localHosts.length > 0) sources.push('profile');
+
+      const policyPaths = this.extractPolicyPathUrls(profileText);
+      let addedPathHost = false;
+      for (const pUrl of policyPaths) {
+        try {
+          const uHost = new URL(pUrl).hostname.toLowerCase();
+          if (this.isNodeHostname(uHost)) {
+            hosts.add(uHost);
+            addedPathHost = true;
+          }
+        } catch {}
+      }
+      if (addedPathHost) sources.push('policy-path-host');
+
+      if (policyPaths.length > 0) {
+        const now = Date.now();
+        // 外部订阅每 10 分钟或首次空缓存时拉取一次节点域名，避免高频请求机场订阅
+        if (this.cachedPolicyPathHosts.length === 0 || now - this.lastPolicyPathFetchAt > 10 * 60 * 1000) {
+          const fetchedHosts = new Set<string>();
+          for (const pUrl of policyPaths) {
+            for (const ua of ['Surge iOS/3231', 'Clash']) {
+              const ctrl = new AbortController();
+              const timer = setTimeout(() => ctrl.abort(), 4000);
+              try {
+                const resp = await fetch(pUrl, {
+                  headers: { 'User-Agent': ua },
+                  signal: ctrl.signal,
+                });
+                if (resp.ok) {
+                  const subText = await resp.text();
+                  const extracted = this.extractProxyHostsFromSubscription(subText);
+                  for (const h of extracted) fetchedHosts.add(h);
+                  if (extracted.length > 0) break; // Surge 格式已提取到节点则无需再试 Clash UA
+                }
+              } catch {
+                // 静默忽略拉取失败
+              } finally {
+                clearTimeout(timer);
+              }
+            }
+          }
+          if (fetchedHosts.size > 0) {
+            this.cachedPolicyPathHosts = Array.from(fetchedHosts);
+            this.lastPolicyPathFetchAt = now;
+          }
+        }
+        if (this.cachedPolicyPathHosts.length > 0) {
+          for (const h of this.cachedPolicyPathHosts) hosts.add(h);
+          sources.push('policy-path');
+        }
       }
     }
 
@@ -1580,8 +1704,10 @@ export class SurgeService {
         if (!matches) continue;
         for (const m of matches) if (this.isNodeHostname(m)) hosts.add(m);
       }
-      source = 'policies-names';
+      if (hosts.size > 0) sources.push('policies-names');
     }
+
+    const source = sources.join('+');
 
     const list = Array.from(hosts).sort();
     // 一条都没学到时保留原值，防止接口变更/引擎未启动把引导集清空
@@ -2030,32 +2156,27 @@ export class SurgeService {
     const missingScripts = expectedScripts.filter((name) => !profile.includes(`${name} = type=`));
 
     // 2.5 YouTube App 与浏览器插件分流校验。
-    // 2026-11-27：YouTube Enhance（App 端）专管 youtubei.googleapis.com + *.googlevideo.com，
-    // response.js 与 ump.js 必须走本地 JSC 兼容副本（带 TextEncoder/TextDecoder polyfill）；
-    // 网页端 www/m.youtube.com 交由 Safari AdBlockHub 处理，不应再出现在 Hub [MITM] 或内置脚本中。
+    const mitmGooglevideo = (await this.db.getOptimizationFlag('youtube_googlevideo_mitm', '0')) === '1';
     const profileLines = profile.split('\n').map((l) => l.trim());
     const ytResponseLine = profileLines.find((l) => l.startsWith('youtube.enhance.response = ')) || '';
     const ytUmpLine = profileLines.find((l) => l.startsWith('youtube.enhance.ump = ')) || '';
-    const fullYtScripts = [
-      'youtube.enhance.ad-break',
-      'youtube.enhance.response',
-      'youtube.enhance.key',
-      'youtube.enhance.ump',
-      'youtube.enhance.init',
-      'youtube.enhance.auto-hd',
-    ];
+    const fullYtScripts = mitmGooglevideo
+      ? ['youtube.enhance.ad-break', 'youtube.enhance.response', 'youtube.enhance.key', 'youtube.enhance.ump']
+      : ['youtube.enhance.ad-break', 'youtube.enhance.response', 'youtube.enhance.key'];
     const missingYtScripts = fullYtScripts.filter((name) => !profile.includes(`${name} = `));
     const staleParams = [
       ...missingYtScripts,
       ...(appliedHosts.has('youtubei.googleapis.com') ? [] : ['youtubei.googleapis.com']),
-      ...(appliedHosts.has('*.googlevideo.com') ? [] : ['*.googlevideo.com']),
+      ...(mitmGooglevideo
+        ? (appliedHosts.has('*.googlevideo.com') ? [] : ['*.googlevideo.com'])
+        : (appliedHosts.has('*.googlevideo.com') ? ['!*.googlevideo.com'] : [])),
       ...(appliedHosts.has('www.youtube.com') ? ['!www.youtube.com'] : []),
       ...(appliedHosts.has('m.youtube.com') ? ['!m.youtube.com'] : []),
       ...(profile.includes('localdns_builtin_yt_web = ') ? ['!localdns_builtin_yt_web'] : []),
       ...(ytResponseLine && ytResponseLine.includes('engine=jsc') && !ytResponseLine.includes('/scripts/yt/')
         ? ['response_missing_jsc_polyfill']
         : []),
-      ...(ytUmpLine && ytUmpLine.includes('engine=jsc') && !ytUmpLine.includes('/scripts/yt/')
+      ...(mitmGooglevideo && ytUmpLine && ytUmpLine.includes('engine=jsc') && !ytUmpLine.includes('/scripts/yt/')
         ? ['ump_missing_jsc_polyfill']
         : []),
     ];

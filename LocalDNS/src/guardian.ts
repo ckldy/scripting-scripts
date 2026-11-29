@@ -35,6 +35,7 @@ export class ProcessGuardian {
   private lastCheckAt = Date.now();
   private isChecking = false;
   private hooksRegistered = false;
+  private consecutiveProbeFails = 0;
 
   public static get(): ProcessGuardian {
     if (!ProcessGuardian.instance) {
@@ -90,15 +91,31 @@ export class ProcessGuardian {
     let healed = false;
 
     try {
-      // 检查 A: 本地 DNS 服务状态（如果服务被意外停止，立即原地重启拉起）
+      // 检查 A: 本地 DNS 服务真实状态 + 环回探活（防止后台恢复后 socket 失效导致假活）
       const server = LocalDnsServer.get();
-      if (!server.getIsRunning()) {
-        console.warn('[Guardian] ⚠️ 检测到本地服务意外停止，看门狗正在原地重启...');
-        const res = server.start(server.getPort() || 9099);
+      let needsRestart = !server.isHealthy();
+      if (!needsRestart) {
+        const probeOk = await server.probeLoopbackHealth(1500);
+        if (probeOk) {
+          this.consecutiveProbeFails = 0;
+        } else {
+          this.consecutiveProbeFails++;
+          if (this.consecutiveProbeFails >= 2) {
+            console.warn('[Guardian] ⚠️ 本地服务环回探活连续 2 次失败，判定假死，准备重建端口...');
+            needsRestart = true;
+          }
+        }
+      }
+      if (needsRestart) {
+        console.warn('[Guardian] ⚠️ 检测到本地服务未运行或底层端口异常，看门狗正在原地重启...');
+        const port = server.getPort() || 9099;
+        server.stop();
+        const res = server.start(port);
         if (res.success) {
+          this.consecutiveProbeFails = 0;
           this.autoHealedCount++;
           healed = true;
-          console.log('[Guardian] ✅ 本地服务已自愈复活，端口:', res.port);
+          console.log('[Guardian] ✅ 本地服务已自愈复活，端口:', res.port, 'HTTPS:', res.httpsPort);
         }
       }
 
@@ -222,7 +239,7 @@ export class ProcessGuardian {
       keeperActive,
       keeperRequested,
       lastFailure,
-      serverRunning: server.getIsRunning(),
+      serverRunning: server.isHealthy(),
       serverPort: server.getPort(),
       autoHealedCount: this.autoHealedCount,
       uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
