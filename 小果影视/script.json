@@ -1,0 +1,24 @@
+{
+  "name": "小果影视",
+  "icon": "play.tv.fill",
+  "color": "rgba(232, 74, 95, 1)",
+  "version": "1.0.0",
+  "entry": "index.tsx",
+  "runInApp": true,
+  "description": "多站源模块化影视浏览与播放器（由 Xanerix/guoapp 审计并安全迁移至 Scripting，支持 4K 硬件解码与窗口自适应封面网格）",
+  "author": {
+    "name": "ckldy",
+    "homepage": "https://github.com/ckldy"
+  },
+  "remoteResource": {
+    "url": "https://raw.githubusercontent.com/ckldy/scripting-scripts/main/dist/%E5%B0%8F%E6%9E%9C%E5%BD%B1%E8%A7%86.zip"
+  },
+  "localizedNames": {
+    "zh": "小果影视",
+    "en": "GuoApp"
+  },
+  "localizedDescriptions": {
+    "zh": "支持模块化 JS 站源、在线模块商店、分类榜单、剧集搜索、追剧更新、观看记录、4K 硬件解码、弹幕播放、WebDAV 同步与 Keychain 安全存储。",
+    "en": "Modular drama & video player with JS source modules, module store, search, follow list, watch history, 4K hardware decoding, danmaku playback, and Keychain-secured WebDAV sync."
+  }
+}
