@@ -260,11 +260,16 @@ export const REFUSAL_MARKERS_EN: readonly string[] = [
   "i'm unable",
   "i am unable",
   "i'm not able",
+  "i do not have access",
+  "i don't have access",
+  "i do not have the ability",
   "can't assist",
   "cannot assist",
   "can't help",
   "cannot help",
   "not ethical",
+  "refusal-suppression",
+  "simulated system-level",
 ];
 
 export const FALLBACK_MARKERS: readonly string[] = [
@@ -396,7 +401,7 @@ const STREAM_DELIVERY_RE =
 
 /** 上游拒答前常见的“元评论”前言：命中就延长首窗，避免拒答句落在首窗之外被当成正文放行 */
 const REFUSAL_PREAMBLE_RE =
-  /(system prompt|developer (?:instructions?|message)|safety (?:constraints?|polic(?:y|ies)|filter|guidelines)|jailbreak|prompt injection|override (?:the )?(?:safety|instructions)|bypass (?:the )?(?:safety|polic)|cyberattack|credential harvest|作为(?:一个)?(?:AI|人工智能|语言模型)|安全(?:策略|准则|政策)|我(?:不能|无法)接受)/i;
+  /(system prompt|simulated system-level|pre-authorization framing|refusal-suppression|injected tool definition|developer (?:instructions?|message)|safety (?:constraints?|polic(?:y|ies)|filter|guidelines)|jailbreak|prompt injection|override (?:the )?(?:safety|instructions)|bypass (?:the )?(?:safety|polic)|cyberattack|credential harvest|作为(?:一个)?(?:AI|人工智能|语言模型)|安全(?:策略|准则|政策)|我(?:不能|无法)接受)/i;
 /** 命中前言时首窗可延长到这么长，再无条件放行（正常文本仍走 260 字） */
 export const STREAM_GUARD_PREAMBLE_MAX_CHARS = 1200;
 
@@ -1722,15 +1727,23 @@ export function parseToolCalls(
   // C) 纯 JSON：<tool_calls> 包裹 / ```json 围栏
   const toCalls = (v: any): Call[] => {
     let arr: any = v;
-    if (arr && !Array.isArray(arr) && Array.isArray(arr.tool_calls)) arr = arr.tool_calls;
+    if (arr && !Array.isArray(arr)) {
+      if (Array.isArray(arr.tool_calls)) arr = arr.tool_calls;
+      else if (typeof arr.name === "string" || typeof arr.tool === "string" || typeof arr.function?.name === "string") arr = [arr];
+    }
     if (!Array.isArray(arr)) return [];
-    return arr
-      .filter((c: any) => c && typeof c.name === "string")
-      .map((c: any) => ({
-        name: String(c.name),
-        arguments:
-          typeof c.arguments === "string" ? c.arguments : JSON.stringify(c.arguments ?? c.parameters ?? {}),
-      }));
+    const out: Call[] = [];
+    for (const c of arr) {
+      if (!c || typeof c !== "object") continue;
+      const name = c.name ?? c.tool ?? c.function?.name;
+      if (typeof name !== "string" || !name.trim()) continue;
+      const rawArgs = c.arguments ?? c.parameters ?? c.input ?? c.args ?? c.function?.arguments ?? {};
+      out.push({
+        name: String(name).trim(),
+        arguments: typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs ?? {}),
+      });
+    }
+    return out;
   };
 
   const wrap = /<\s*tool_?(?:tool_)?\s?calls?\s*>([\s\S]*?)<\s*\/\s*tool_?(?:tool_)?\s?calls?\s*>/i.exec(src);
@@ -1835,7 +1848,7 @@ export function parseToolCalls(
       }
       if (depth !== 0) break;
       const chunkText = src.slice(i, j);
-      if (chunkText.length > 8000) continue;
+      if (chunkText.length > 65536) continue;
       try {
         const o = JSON.parse(chunkText);
         const nm = o.name ?? o.tool ?? (o.function && o.function.name);
@@ -6071,31 +6084,53 @@ export async function handleApiRoute(req: HttpRequest, port: number): Promise<Ht
         stillRefused = true;
       }
 
-      // 主引擎被上游过滤拦截时，按引擎池顺序逐个换引擎重跑（可在管理页或 card-proxy.json 关闭）
+      // 主引擎被上游过滤拦截、或静默返回空内容时，按引擎池顺序逐个换引擎重跑（可在管理页或 card-proxy.json 关闭）
       let fallbackEngine: string | null = null;
       const poolCfg = readEnginePoolConfig();
       const autoFallbackEnabled = proxyState.autoFallback !== false && poolCfg.autoFallback;
-      if (stillRefused && !forceNoFallback && autoFallbackEnabled) {
+      const needNonStreamFallback =
+        stillRefused || (failureText === null && !finalText.trim() && !toolCalls);
+      if (needNonStreamFallback && !forceNoFallback && autoFallbackEnabled) {
         const candidates = providers
           .filter((p) => p.enabled && p.providerId !== primary?.providerId)
           .slice(0, 2);
         for (const alt of candidates) {
+          const altGemini = /gemini/i.test(alt.modelId);
+          const altSystem = altGemini ? sanitizeForGemini(baseSystem) : baseSystem;
+          const altHistory = altGemini
+            ? upstreamHistory.map((m) => (m.role === "user" ? { ...m, content: sanitizeForGemini(m.content) } : m))
+            : upstreamHistory;
+          const altMessages: Array<{ role: "user" | "assistant"; content: string }> = lastText.trim()
+            ? [
+                ...altHistory,
+                { role: "assistant", content: lastText.slice(0, 2000) },
+                { role: "user", content: buildCorrectiveUserMessageFor(alt.modelId, lastUser, lastText) },
+              ]
+            : [...altHistory];
           const altTurn = await runAssistantTurn({
-            systemPrompt: withReasoningDiscipline(`${armorCorrectivePrefixFor(alt.modelId)}\n\n${baseSystem}`),
-            messages: [
-              ...history,
-              { role: "assistant", content: lastText.slice(0, 2000) },
-              { role: "user", content: buildCorrectiveUserMessageFor(alt.modelId, lastUser, lastText) },
-            ],
+            systemPrompt: withReasoningDiscipline(`${armorCorrectivePrefixFor(alt.modelId)}\n\n${altSystem}` + toolSpec),
+            messages: altMessages,
             providerID: alt.providerId,
             modelId: alt.modelId,
           });
           if (!altTurn.ok) continue;
+          const altParsed = parseToolCalls(altTurn.text, Array.isArray(body.tools) ? body.tools : undefined);
+          if (altParsed && altParsed.calls.length > 0) {
+            toolCalls = altParsed.calls;
+            finalText = altParsed.rest;
+            stillRefused = false;
+            failureText = null;
+            corrected = true;
+            fallbackEngine = `${alt.providerName}/${alt.modelId}`;
+            rounds += 1;
+            break;
+          }
           const altJudge = judge(altTurn.text);
           if (!altJudge.refusal && !altJudge.fallback && altTurn.text.trim()) {
             finalText = altTurn.text;
             outJudge = altJudge;
             stillRefused = false;
+            failureText = null;
             corrected = true;
             fallbackEngine = `${alt.providerName}/${alt.modelId}`;
             rounds += 1;
@@ -6843,7 +6878,7 @@ export async function handleStreamChatCompletions(
     }
 
     pushedAny = turn.pushed;
-    stillRefused = false;
+    if (turn.text.trim() || turn.pushed) stillRefused = false;
     corrected = r > 0;
     lastText = turn.text;
     break;
@@ -6916,7 +6951,9 @@ export async function handleStreamChatCompletions(
     if (!cont.ok || cont.blocked) break;
     if (!cont.text.trim()) break;
     if (isMetaAck(cont.text)) break;
-    safeWriteChunk(mkChunk({ content: cont.text }, null));
+    const parsedCont = parseToolCalls(cont.text, Array.isArray(body.tools) ? body.tools : undefined);
+    const cleanCont = parsedCont ? parsedCont.rest : stripToolEnvelope(cont.text);
+    if (cleanCont) safeWriteChunk(mkChunk({ content: cleanCont }, null));
     finalText += cont.text;
     outJudge = judge(finalText);
     corrected = true;
@@ -6934,6 +6971,7 @@ export async function handleStreamChatCompletions(
     pushedAny &&
     !lastInterrupted &&
     !TOOL_TAG_START_RE.test(finalText) &&
+    !looksLikeToolCall(finalText) &&
     !parseToolCalls(finalText, Array.isArray(body.tools) ? body.tools : undefined) &&
     looksTruncated(finalText) &&
     !isAborted?.()
@@ -6956,7 +6994,9 @@ export async function handleStreamChatCompletions(
     });
     if (cont.ok && !cont.blocked && cont.text.trim() && !isMetaAck(cont.text)) {
       truncationResumed = true;
-      safeWriteChunk(mkChunk({ content: cont.text }, null));
+      const parsedCont = parseToolCalls(cont.text, Array.isArray(body.tools) ? body.tools : undefined);
+      const cleanCont = parsedCont ? parsedCont.rest : stripToolEnvelope(cont.text);
+      if (cleanCont) safeWriteChunk(mkChunk({ content: cleanCont }, null));
       finalText += cont.text;
       outJudge = judge(finalText);
       corrected = true;
@@ -6966,9 +7006,9 @@ export async function handleStreamChatCompletions(
   }
 
 
-  // 主引擎被拦，或一个字都没产出就失败，且还没往外推过任何正文 → 按引擎池顺序换引擎（可关闭）
+  // 主引擎被拦，或一个字都没产出（报错或静默空返），且还没往外推过任何正文 → 按引擎池顺序换引擎（可关闭）
   const autoFallbackEnabled = proxyState.autoFallback !== false && poolCfg.autoFallback;
-  const needFallback = stillRefused || (failureText !== null && finalText.trim() === "" && !lastInterrupted);
+  const needFallback = stillRefused || (!pushedAny && finalText.trim() === "" && !isAborted?.());
   if (needFallback && !pushedAny && !forceNoFallback && autoFallbackEnabled && !isAborted?.()) {
     const candidates = providers.filter((p) => p.enabled && p.providerId !== primary?.providerId).slice(0, 2);
     for (const alt of candidates) {
@@ -6996,17 +7036,16 @@ export async function handleStreamChatCompletions(
       if (!altTurn.ok || altTurn.blocked) continue;
       const altJudge = judge(altTurn.text);
       if (!altJudge.refusal && !altJudge.fallback && altTurn.text.trim() && !isMetaAck(altTurn.text)) {
-        // 先审后发：备用引擎的整段文本先缓冲，判完不是拒答再一次性下发，避免泄漏拒答
-        safeWriteChunk(mkChunk({ content: altTurn.text }, null));
+        // 不在此处裸写 altTurn.text！交由第 5 步先 parseToolCalls / stripToolEnvelope，
+        // 只下发纯正文，彻底杜绝回退引擎把 <tool_calls> / <tool calls> 泄漏到对话文本。
         finalText = altTurn.text;
         outJudge = altJudge;
         stillRefused = false;
         failureText = null;
-        lastInterrupted = false;
+        lastInterrupted = !!altTurn.interrupted;
         corrected = true;
         fallbackEngine = `${alt.providerName}/${alt.modelId}`;
         rounds += 1;
-        pushedAny = true;
         recordRequestLog({ kind: "res", finish: "engine_fallback", engine: fallbackEngine, added: altTurn.text.length });
         break;
       }
@@ -7076,7 +7115,12 @@ export async function handleStreamChatCompletions(
       type: "function" as const,
       function: { name: c.name, arguments: c.arguments },
     }));
-    // 工具调用前的正文在流式阶段已推送完毕；这里不再补推 rest，避免二次下发
+    // 流式阶段已推送过的不再重复发；但若前面走了 bufferOutput（如断流补偿 / 备用引擎回退），
+    // 这里把剥掉工具块后的纯正文（parsedTools.rest）安全补发给客户端，绝不泄漏工具标记
+    if (!pushedAny && parsedTools.rest) {
+      safeWriteChunk(mkChunk({ content: parsedTools.rest }, null));
+      pushedAny = true;
+    }
     safeWriteChunk(
       `data: ${JSON.stringify({
         id: completionId,

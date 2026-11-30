@@ -3588,6 +3588,34 @@ async function run() {
   selfTestGateway(actualPort).catch((e) => console.log("[自检] 异常", e));
   checkGatewayProviderRegistered(actualPort).catch((e) => console.log("[检查] 异常", e));
 
+  let shutdownStarted = false;
+  const performShutdownAndExit = async () => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    console.log("[寒霜注入工具] 收到明确退出指令，开始释放后台常驻保活与网关服务...");
+    try {
+      await backgroundManager.stopKeepAlive();
+    } catch {}
+    selfHealer.stopDaemon();
+    stopTrueStreamEngine();
+    if (globalServer) {
+      try {
+        globalServer.stop();
+      } catch {}
+      globalServer = null;
+    }
+    console.log("[寒霜注入工具] 资源清理完毕，已安全退出");
+    Script.exit();
+  };
+
+  // 即使前台 UI（presentMainView）尚未关闭，/api/keepalive/exit 也能立即生效并退出
+  const exitWatcher = setInterval(() => {
+    if (isGlobalExitRequested()) {
+      clearInterval(exitWatcher);
+      performShutdownAndExit().catch(() => Script.exit());
+    }
+  }, 800);
+
   // 5. 首次展现主界面（秒开）
   await presentMainView();
 
@@ -3600,21 +3628,8 @@ async function run() {
     });
   }
 
-  // 7. 用户明确要求彻底退出：清理所有资源
-  console.log("[寒霜注入工具] 收到明确退出指令，开始释放后台常驻保活与网关服务...");
-  try {
-    await backgroundManager.stopKeepAlive();
-  } catch {}
-  selfHealer.stopDaemon();
-  stopTrueStreamEngine();
-  if (globalServer) {
-    try {
-      globalServer.stop();
-    } catch {}
-    globalServer = null;
-  }
-  console.log("[寒霜注入工具] 资源清理完毕，已安全退出");
-  Script.exit();
+  clearInterval(exitWatcher);
+  await performShutdownAndExit();
 }
 
 run();
