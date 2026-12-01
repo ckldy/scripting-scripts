@@ -45,15 +45,38 @@ export class AppStore {
   webdav: WebDavConfig = { ...DEFAULT_WEBDAV }
   diagnostics: DiagnosticEntry[] = []
   private listeners = new Set<() => void>()
+  private autoSyncTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor() {
     this.load()
     moduleManager.setLogger((level, source, message) => {
       this.addDiagnostic(level, source, message)
     })
+    moduleManager.setOnChanged(() => {
+      const active = moduleManager.getModule(this.settings.activeSourceId)
+      if (!active || !active.enabled || active.error) {
+        const first = moduleManager.listEnabledModules()[0]
+        if (first && first.id !== this.settings.activeSourceId) {
+          this.settings = { ...this.settings, activeSourceId: first.id }
+          Storage.set(SETTINGS_KEY, this.settings)
+        }
+      }
+      this.emit()
+    })
     streamProxy.setLogger((level, source, message) => {
       this.addDiagnostic(level, source, message)
     })
+  }
+
+  private scheduleAutoSync(): void {
+    if (!this.webdav.autoSync || !this.webdav.url.trim()) return
+    if (this.autoSyncTimer) clearTimeout(this.autoSyncTimer)
+    this.autoSyncTimer = setTimeout(() => {
+      this.autoSyncTimer = null
+      void this.syncWebDavUpload().catch((err) => {
+        this.addDiagnostic("warn", "webdav", `自动同步上传失败: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    }, 3000)
   }
 
   subscribe(fn: () => void): () => void {
@@ -145,6 +168,7 @@ export class AppStore {
     }
     Storage.set(FOLLOWS_KEY, this.follows)
     this.emit()
+    this.scheduleAutoSync()
     return !exists
   }
 
@@ -152,6 +176,7 @@ export class AppStore {
     this.follows = this.follows.filter((f) => !dramaIds.has(f.drama.id))
     Storage.set(FOLLOWS_KEY, this.follows)
     this.emit()
+    this.scheduleAutoSync()
   }
 
   async checkFollowUpdates(): Promise<number> {
@@ -218,6 +243,7 @@ export class AppStore {
     Storage.set(HISTORY_KEY, this.history)
     this.clearFollowUpdateBadge(entry.drama.id)
     this.emit()
+    this.scheduleAutoSync()
   }
 
   lastWatchFor(dramaId: string): WatchEntry | undefined {
@@ -281,6 +307,48 @@ export class AppStore {
     return headers
   }
 
+  private async webDavFetch(
+    rawUrl: string,
+    method: string,
+    extraHeaders: Record<string, string> = {},
+    body?: string
+  ): Promise<Awaited<ReturnType<typeof fetch>>> {
+    let currentUrl = rawUrl
+    let currentMethod = method
+    let currentBody = body
+    const baseOrigin = new URL(rawUrl).origin
+    for (let hop = 0; hop <= 3; hop++) {
+      const targetOrigin = new URL(currentUrl).origin
+      const headers: Record<string, string> = { ...extraHeaders }
+      if (targetOrigin === baseOrigin) {
+        Object.assign(headers, this.webDavHeaders())
+      }
+      const res = await fetch(currentUrl, {
+        method: currentMethod,
+        headers,
+        body: currentBody,
+        timeout: 20,
+        handleRedirect: async () => null,
+      })
+      const loc = res.headers.get("location")
+      if (res.status >= 300 && res.status < 400 && loc) {
+        if (hop >= 3) throw new Error("WebDAV 重定向次数过多")
+        const nextUrl = new URL(loc, currentUrl)
+        if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+          throw new Error("WebDAV 重定向协议不受支持")
+        }
+        if ((res.status === 301 || res.status === 302 || res.status === 303) && currentMethod === "POST") {
+          currentMethod = "GET"
+          currentBody = undefined
+        }
+        currentUrl = nextUrl.href
+        continue
+      }
+      return res
+    }
+    throw new Error("WebDAV 重定向次数过多")
+  }
+
   async testWebDav(): Promise<void> {
     const raw = this.webdav.url.trim()
     if (!raw) throw new Error("请先填写 WebDAV 地址")
@@ -288,10 +356,7 @@ export class AppStore {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new Error("WebDAV 地址无效")
     }
-    const res = await fetch(parsed.href, {
-      method: "PROPFIND",
-      headers: { ...this.webDavHeaders(), Depth: "0" },
-    })
+    const res = await this.webDavFetch(parsed.href, "PROPFIND", { Depth: "0" })
     if (res.status === 401 || res.status === 403) {
       throw new Error("WebDAV 认证失败，请检查用户名或应用密码")
     }
@@ -303,15 +368,10 @@ export class AppStore {
   async syncWebDavUpload(): Promise<void> {
     const url = this.webDavFileUrl()
     const payload = this.exportBackupJson()
-    const headers = this.webDavHeaders()
     // Ensure directory exists via MKCOL if needed
     const dirUrl = url.slice(0, url.lastIndexOf("/") + 1)
-    await fetch(dirUrl, { method: "MKCOL", headers }).catch(() => {})
-    const res = await fetch(url, {
-      method: "PUT",
-      headers: { ...headers, "Content-Type": "application/json; charset=utf-8" },
-      body: payload,
-    })
+    await this.webDavFetch(dirUrl, "MKCOL").catch(() => {})
+    const res = await this.webDavFetch(url, "PUT", { "Content-Type": "application/json; charset=utf-8" }, payload)
     if (![200, 201, 204].includes(res.status)) {
       throw new Error(`WebDAV 上传失败: HTTP ${res.status}`)
     }
@@ -320,10 +380,7 @@ export class AppStore {
 
   async syncWebDavDownload(): Promise<void> {
     const url = this.webDavFileUrl()
-    const res = await fetch(url, {
-      method: "GET",
-      headers: this.webDavHeaders(),
-    })
+    const res = await this.webDavFetch(url, "GET")
     if (res.status === 404) throw new Error("WebDAV 云端暂无备份文件")
     if (!res.ok) throw new Error(`WebDAV 下载失败: HTTP ${res.status}`)
     const text = await res.text()

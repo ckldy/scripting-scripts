@@ -195,6 +195,8 @@ export function PlayerView({
   const currentChapter = chapters[currentIndex]
   const sourceId = drama.source || drama.id.split(":")[0]
   const dramaTitle = displayTitle(drama)
+  const latestEpisodeRef = useRef({ chapter: currentChapter, index: currentIndex })
+  latestEpisodeRef.current = { chapter: currentChapter, index: currentIndex }
 
   const saveProgress = (chap: Chapter, idx: number, pos: number, dur: number) => {
     appStore.recordWatch({
@@ -219,8 +221,13 @@ export function PlayerView({
       try {
         Device.supportedInterfaceOrientations = prevOrientations
       } catch {}
-      if (currentChapter) {
-        saveProgress(currentChapter, currentIndex, controller.position || 0, controller.duration || 0)
+      if (latestEpisodeRef.current.chapter) {
+        saveProgress(
+          latestEpisodeRef.current.chapter,
+          latestEpisodeRef.current.index,
+          controller.position || 0,
+          controller.duration || 0
+        )
       }
       streamProxy.releaseSession(proxyTokenRef.current)
       proxyTokenRef.current = null
@@ -642,7 +649,10 @@ export function PlayerView({
                 <Button
                   title="重试"
                   buttonStyle={loginRequired ? "bordered" : "borderedProminent"}
-                  action={() => setReloadNonce((n) => n + 1)}
+                  action={() => {
+                    resolvedCacheRef.current = null
+                    setReloadNonce((n) => n + 1)
+                  }}
                 />
                 {variants.length > 1 ? (
                   <Button

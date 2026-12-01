@@ -24,6 +24,7 @@ export function SettingsView() {
   const [wdDir, setWdDir] = useState(appStore.webdav.directory)
   const [wdUser, setWdUser] = useState(appStore.webdav.username)
   const [wdPass, setWdPass] = useState(() => appStore.getWebDavPassword())
+  const [wdAutoSync, setWdAutoSync] = useState(appStore.webdav.autoSync)
   const [wdBusy, setWdBusy] = useState(false)
   const [diagnostics, setDiagnostics] = useState<DiagnosticEntry[]>(appStore.diagnostics)
 
@@ -31,16 +32,17 @@ export function SettingsView() {
     return appStore.subscribe(() => {
       setSettings(appStore.settings)
       setDiagnostics(appStore.diagnostics)
+      setWdAutoSync(appStore.webdav.autoSync)
     })
   }, [])
 
-  const saveWebDav = () => {
+  const saveWebDav = (nextAuto = wdAutoSync) => {
     appStore.saveWebDavConfig(
       {
         url: wdUrl,
         directory: wdDir,
         username: wdUser,
-        autoSync: appStore.webdav.autoSync,
+        autoSync: nextAuto,
       },
       wdPass
     )
@@ -164,6 +166,14 @@ export function SettingsView() {
           prompt="安全保存在 Keychain"
           value={wdPass}
           onChanged={setWdPass}
+        />
+        <Toggle
+          title="追剧/记录变更自动上传"
+          value={wdAutoSync}
+          onChanged={(v) => {
+            setWdAutoSync(v)
+            saveWebDav(v)
+          }}
         />
         <HStack spacing={10}>
           <Button

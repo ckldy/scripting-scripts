@@ -2,7 +2,7 @@ import * as http from "node:http"
 import * as crypto from "node:crypto"
 import { Buffer } from "node:buffer"
 import { fetch } from "scripting"
-import { getCfSession } from "./cfSession"
+import { clearCfSession, getCfSession, isCloudflareChallenge } from "./cfSession"
 import { validateExternalHttpUrl } from "./security"
 import type { MediaResult } from "./types"
 
@@ -310,7 +310,7 @@ export class LocalStreamProxy {
 
     const isHls =
       !!media.playlist ||
-      new URL(media.url).pathname.toLowerCase().endsWith(".m3u8")
+      /\.(m3u8|hls)$/i.test(new URL(media.url).pathname)
     const asset: StreamAsset = {
       kind: isHls ? "entry_playlist" : "media",
       address: media.url,
@@ -504,7 +504,13 @@ export class LocalStreamProxy {
         (new URL(finalUrl).pathname.toLowerCase().endsWith(".m3u8") && !ct.includes("video/mp4"))
 
       if (upstream.status !== 200 && upstream.status !== 206) {
-        this.onLog?.("warn", session.sourceId, `媒体代理上游返回 HTTP ${upstream.status}: ${new URL(finalUrl).hostname}`)
+        const finalHost = new URL(finalUrl).hostname
+        if (isCloudflareChallenge(upstream.status, upstream.headers, "")) {
+          clearCfSession(finalHost)
+          this.onLog?.("warn", session.sourceId, `媒体代理遭遇 Cloudflare 拦截 (HTTP ${upstream.status})，已清理过期凭证，请刷新页面重新验证: ${finalHost}`)
+        } else {
+          this.onLog?.("warn", session.sourceId, `媒体代理上游返回 HTTP ${upstream.status}: ${finalHost}`)
+        }
         res.statusCode = upstream.status
         res.end()
         return
@@ -646,7 +652,12 @@ export class LocalStreamProxy {
     }
     if (upstream.url) validateExternalHttpUrl(upstream.url, false)
     if (upstream.status !== 200) {
-      this.onLog?.("warn", "coverProxy", `封面请求失败 HTTP ${upstream.status}: ${targetHost}`)
+      if (isCloudflareChallenge(upstream.status, upstream.headers, "")) {
+        clearCfSession(targetHost)
+        this.onLog?.("warn", sourceHint || "coverProxy", `封面遭遇 Cloudflare 拦截 HTTP ${upstream.status}，已清理凭证: ${targetHost}`)
+      } else {
+        this.onLog?.("warn", sourceHint || "coverProxy", `封面请求失败 HTTP ${upstream.status}: ${targetHost}`)
+      }
       res.statusCode = upstream.status || 502
       res.end()
       return

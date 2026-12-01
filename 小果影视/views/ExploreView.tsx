@@ -13,6 +13,7 @@ import {
   Text,
   VStack,
   useEffect,
+  useRef,
   useState,
 } from "scripting"
 import { moduleManager } from "../core/moduleManager"
@@ -39,6 +40,7 @@ export function ExploreView() {
   const [loading, setLoading] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [blurMode, setBlurMode] = useState(appStore.settings.coverBlurMode)
+  const reqSeqRef = useRef(0)
 
   const currentMod = modules.find((m) => m.id === activeSourceId) || modules[0]
 
@@ -51,12 +53,14 @@ export function ExploreView() {
   }, [])
 
   const loadCategoriesAndFirstPage = async (sourceId: string, force = false) => {
+    const seq = ++reqSeqRef.current
     setLoading(true)
     setErrorMsg(null)
     setDramas([])
     setRankingItems([])
     try {
       const cats = await moduleManager.categories(sourceId, force)
+      if (seq !== reqSeqRef.current) return
       setCategories(cats)
       const firstTab: ActiveTab =
         cats.length > 0
@@ -64,23 +68,27 @@ export function ExploreView() {
           : { kind: "category", id: "", name: "全部" }
       setActiveTab(firstTab)
       const res = await moduleManager.catalogPage(sourceId, 1, firstTab.id)
+      if (seq !== reqSeqRef.current) return
       setDramas(res.items || [])
       setPage(1)
       setHasMore(!!res.hasMore)
       if (res.warning) setErrorMsg(res.warning)
     } catch (err) {
+      if (seq !== reqSeqRef.current) return
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) setLoading(false)
     }
   }
 
   const loadTabPage = async (sourceId: string, tab: ActiveTab, targetPage: number) => {
+    const seq = ++reqSeqRef.current
     setLoading(true)
     setErrorMsg(null)
     try {
       if (tab.kind === "category") {
         const res = await moduleManager.catalogPage(sourceId, targetPage, tab.id)
+        if (seq !== reqSeqRef.current) return
         if (targetPage === 1) setDramas(res.items || [])
         else setDramas((prev) => [...prev, ...(res.items || [])])
         setRankingItems([])
@@ -88,6 +96,7 @@ export function ExploreView() {
         if (res.warning) setErrorMsg(res.warning)
       } else {
         const res = await moduleManager.rankingPage(sourceId, tab.board.id, targetPage)
+        if (seq !== reqSeqRef.current) return
         if (targetPage === 1) setRankingItems(res.items || [])
         else setRankingItems((prev) => [...prev, ...(res.items || [])])
         setDramas([])
@@ -95,9 +104,10 @@ export function ExploreView() {
       }
       setPage(targetPage)
     } catch (err) {
+      if (seq !== reqSeqRef.current) return
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) setLoading(false)
     }
   }
 

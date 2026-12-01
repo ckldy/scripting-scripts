@@ -23,6 +23,13 @@
 
 ## 更新日志
 
+### v1.0.3
+- **播放器退出进度保存与重试缓存修复**：修复切集/自动连播后关闭播放器时因旧闭包捕获导致将进度写回初始集的 Bug；普通「重试」自动清空过期选线缓存并重新向站源取流；
+- **全页面异步竞态防护**：`ExploreView`、`DetailView`、`SearchView` 统一接入请求序号，防止快速切源/切分类/搜索联想词晚归覆盖当前界面，搜索页明确区分「未搜索」与「无结果」；
+- **模块启用状态实时同步**：`moduleManager` 启用/停用/安装/卸载变更即时通知 `appStore`，并在当前站源被停用或卸载时自动回退可用模块；
+- **`hostBridge` & `streamProxy` 深度加固**：跨域重定向逐跳动态匹配 CF 会话与最终 `preferredSite`；`parseHtml` 补充 HTML 实体解码与 `<script>`/`<style>` 原始内容隔离；媒体/封面代理支持 `.hls` 识别并在遇 CF 拦截时主动清除失效凭证；
+- **WebDAV 自动同步与超时/重定向安全**：设置页补齐「追剧/记录变更自动上传」开关，WebDAV 请求增加 20 秒超时与同源认证保护重定向；清理项目残留空目录。
+
 ### v1.0.2
 - **Cloudflare Turnstile 验证与 HTTP/2 重定向修复**：内置原生模态验证页（`CfVerifyView`）自动采集与持久化 `cf_clearance`、UA 并拦截广告干扰脚本；`hostBridge`、`streamProxy` 与 `PlayerView` 统一改为安全手动逐跳重定向跟随，彻底解决 HTTP/2 301/302 跳转导致的「网络连接已中断。」；
 - **大体积 MP4 真流式代理与 403/405 探测回退**：媒体代理改用 `upstream.body.getReader()` 实时流式透传，消除缓冲挂起与跨站 Cookie 泄漏；直链探活在 `HEAD` 被拒时自动回退 `Range: bytes=0-1` 探测；

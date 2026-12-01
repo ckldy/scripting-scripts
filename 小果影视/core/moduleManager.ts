@@ -137,9 +137,18 @@ interface LoadedModuleInstance {
 export class ModuleManager {
   private readonly loaded = new Map<string, LoadedModuleInstance>()
   private onLog?: (level: DiagnosticEntry["level"], source: string, message: string) => void
+  private onChanged?: () => void
 
   setLogger(logger: (level: DiagnosticEntry["level"], source: string, message: string) => void) {
     this.onLog = logger
+  }
+
+  setOnChanged(listener: () => void) {
+    this.onChanged = listener
+  }
+
+  private notifyChanged() {
+    this.onChanged?.()
   }
 
   private baseDir(): string {
@@ -387,6 +396,7 @@ export class ModuleManager {
     this.saveDisabledSet(set)
     const mod = this.loaded.get(id)
     if (mod) mod.info.enabled = enabled
+    this.notifyChanged()
   }
 
   async uninstall(id: string): Promise<void> {
@@ -404,6 +414,7 @@ export class ModuleManager {
       removed.add("jsexample")
       this.saveRemovedBundledSet(removed)
     }
+    this.notifyChanged()
   }
 
   async installFiles(manifestText: string, codeText: string): Promise<InstalledModuleInfo> {
@@ -438,6 +449,7 @@ export class ModuleManager {
     if (!installed || installed.error) {
       throw new Error(installed?.error || "模块安装后未能加载")
     }
+    this.notifyChanged()
     return installed
   }
 

@@ -11,6 +11,7 @@ import {
   Text,
   VStack,
   useEffect,
+  useRef,
   useState,
 } from "scripting"
 import { moduleManager } from "../core/moduleManager"
@@ -36,15 +37,18 @@ export function DetailView({ initialDrama }: { initialDrama: Drama }) {
   const [groupIndex, setGroupIndex] = useState(0)
   const [followed, setFollowed] = useState(() => appStore.isFollowed(initialDrama.id))
   const [lastWatch, setLastWatch] = useState(() => appStore.lastWatchFor(initialDrama.id))
+  const reqSeqRef = useRef(0)
 
   const modId = initialDrama.source || initialDrama.id.split(":")[0]
   const modInfo = moduleManager.getModule(modId)
 
   const loadDetail = async () => {
+    const seq = ++reqSeqRef.current
     setLoading(true)
     setErrorMsg(null)
     try {
       const res = await moduleManager.detail(modId, sourceIdOf(initialDrama))
+      if (seq !== reqSeqRef.current) return
       const merged = { ...initialDrama, ...res.drama }
       setDrama(merged)
       setChapters(res.chapters || [])
@@ -56,9 +60,10 @@ export function DetailView({ initialDrama }: { initialDrama: Drama }) {
       }
       appStore.clearFollowUpdateBadge(merged.id)
     } catch (err) {
+      if (seq !== reqSeqRef.current) return
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) setLoading(false)
     }
   }
 

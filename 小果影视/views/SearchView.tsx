@@ -11,6 +11,7 @@ import {
   TextField,
   VStack,
   useEffect,
+  useRef,
   useState,
 } from "scripting"
 import { moduleManager } from "../core/moduleManager"
@@ -28,6 +29,8 @@ export function SearchView({ sourceId }: { sourceId: string }) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(false)
+  const [hasSearched, setHasSearched] = useState(false)
+  const searchSeqRef = useRef(0)
 
   const modInfo = moduleManager.getModule(sourceId)
   const blurMode = appStore.settings.coverBlurMode
@@ -45,26 +48,38 @@ export function SearchView({ sourceId }: { sourceId: string }) {
       setSuggestions([])
       return
     }
+    let cancelled = false
     const timer = setTimeout(() => {
       moduleManager
         .suggestions(sourceId, trimmed)
-        .then(setSuggestions)
-        .catch(() => setSuggestions([]))
+        .then((items) => {
+          if (!cancelled) setSuggestions(items)
+        })
+        .catch(() => {
+          if (!cancelled) setSuggestions([])
+        })
     }, 280)
-    return () => clearTimeout(timer)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
   }, [query, sourceId])
 
   const runSearch = async (kw: string, targetPage = 1) => {
     const q = kw.trim()
     if (!q) return
+    const seq = ++searchSeqRef.current
     setQuery(q)
     setLoading(true)
     setErrorMsg(null)
+    setHasSearched(true)
     if (targetPage === 1) {
+      setSuggestions([])
       appStore.addRecentSearch(q)
     }
     try {
       const res = await moduleManager.search(sourceId, targetPage, q)
+      if (seq !== searchSeqRef.current) return
       if (targetPage === 1) {
         setResults(res.items || [])
       } else {
@@ -74,9 +89,10 @@ export function SearchView({ sourceId }: { sourceId: string }) {
       setHasMore(!!res.hasMore)
       if (res.warning) setErrorMsg(res.warning)
     } catch (err) {
+      if (seq !== searchSeqRef.current) return
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if (seq === searchSeqRef.current) setLoading(false)
     }
   }
 
@@ -188,6 +204,10 @@ export function SearchView({ sourceId }: { sourceId: string }) {
               />
             ) : null}
           </VStack>
+        ) : !loading && hasSearched ? (
+          <Text font={13} foregroundStyle="secondaryLabel">
+            未找到相关结果
+          </Text>
         ) : !loading && query.trim() ? (
           <Text font={13} foregroundStyle="secondaryLabel">
             按回车或点击搜索查看结果

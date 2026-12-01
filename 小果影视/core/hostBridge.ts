@@ -159,10 +159,32 @@ const VOID_HTML_TAGS = new Set([
   "link", "meta", "param", "source", "track", "wbr",
 ])
 
+function decodeHtmlEntities(text: string): string {
+  if (!text || !text.includes("&")) return text
+  const named: Record<string, string> = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: "\u00a0",
+  }
+  return text.replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, (entity, body: string) => {
+    if (body[0] === "#") {
+      const code = body[1] === "x" || body[1] === "X"
+        ? parseInt(body.slice(2), 16)
+        : parseInt(body.slice(1), 10)
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity
+    }
+    return Object.prototype.hasOwnProperty.call(named, body) ? named[body] : entity
+  })
+}
+
 function parseHtmlTree(html: string): HtmlNode {
   const root: HtmlNode = { tag: "document", children: [] }
   const stack: HtmlNode[] = [root]
-  const tokenRegex = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9:-]+)\s*>|<([a-zA-Z0-9:-]+)((?:\s+[^<>]*?)?)\s*(\/?)>|([^<]+)/g
+  const tokenRegex =
+    /<!--[\s\S]*?-->|<\/([a-zA-Z0-9:-]+)\s*>|<([a-zA-Z0-9:-]+)((?:\s+[^<>]*?)?)\s*(\/?)>|([^<]+)/g
   const attrRegex = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g
 
   let match: RegExpExecArray | null
@@ -184,7 +206,7 @@ function parseHtmlTree(html: string): HtmlNode {
         let am: RegExpExecArray | null
         while ((am = attrRegex.exec(rawAttrs)) !== null) {
           if (am[1]) {
-            attrs[am[1].toLowerCase()] = am[2] ?? am[3] ?? am[4] ?? ""
+            attrs[am[1].toLowerCase()] = decodeHtmlEntities(am[2] ?? am[3] ?? am[4] ?? "")
           }
         }
       }
@@ -193,11 +215,24 @@ function parseHtmlTree(html: string): HtmlNode {
       if (!parent.children) parent.children = []
       parent.children.push(node)
       const selfClosing = match[4] === "/" || VOID_HTML_TAGS.has(tag)
-      if (!selfClosing) {
+      if (!selfClosing && (tag === "script" || tag === "style")) {
+        // 原始文本标签内的 '<' '>' 不作为子标签解析，避免内联脚本比较符破坏 DOM 栈
+        const closeRe = new RegExp(`</${tag}\\s*>`, "i")
+        const rest = html.slice(tokenRegex.lastIndex)
+        const endMatch = closeRe.exec(rest)
+        if (endMatch) {
+          const rawText = rest.slice(0, endMatch.index)
+          if (rawText) node.children!.push({ text: rawText })
+          tokenRegex.lastIndex += endMatch.index + endMatch[0].length
+        } else {
+          if (rest) node.children!.push({ text: rest })
+          tokenRegex.lastIndex = html.length
+        }
+      } else if (!selfClosing) {
         stack.push(node)
       }
     } else if (match[5]) {
-      const text = match[5]
+      const text = decodeHtmlEntities(match[5])
       if (text) {
         const parent = stack[stack.length - 1]
         if (!parent.children) parent.children = []
@@ -370,23 +405,30 @@ export class ModuleHostRuntime {
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     let redirectHops = 0
     let needCfSolve = false
+    let cfTargetUrl = parsed.href
     try {
-      const headers: Record<string, string> = {
+      const baseHeaders: Record<string, string> = {
         "User-Agent": DEFAULT_UA,
         ...(init.headers || {}),
       }
-      const cf = getCfSession(parsed.hostname)
-      if (cf) {
-        for (const k of Object.keys(headers)) {
-          if (k.toLowerCase() === "user-agent") delete headers[k]
+      const applyCfForHost = (hostname: string): Record<string, string> => {
+        const hopHeaders: Record<string, string> = { ...baseHeaders }
+        const cf = getCfSession(hostname)
+        if (cf) {
+          for (const k of Object.keys(hopHeaders)) {
+            if (k.toLowerCase() === "user-agent") delete hopHeaders[k]
+          }
+          hopHeaders["User-Agent"] = cf.userAgent
+          const existingCookieKey = Object.keys(hopHeaders).find((k) => k.toLowerCase() === "cookie")
+          const existingCookie = existingCookieKey ? hopHeaders[existingCookieKey] : ""
+          if (existingCookieKey && existingCookieKey !== "Cookie") delete hopHeaders[existingCookieKey]
+          hopHeaders["Cookie"] = existingCookie ? `${existingCookie}; ${cf.cookie}` : cf.cookie
         }
-        headers["User-Agent"] = cf.userAgent
-        const existingCookieKey = Object.keys(headers).find((k) => k.toLowerCase() === "cookie")
-        const existingCookie = existingCookieKey ? headers[existingCookieKey] : ""
-        if (existingCookieKey && existingCookieKey !== "Cookie") delete headers[existingCookieKey]
-        headers["Cookie"] = existingCookie ? `${existingCookie}; ${cf.cookie}` : cf.cookie
+        return hopHeaders
       }
+
       let currentUrl = parsed.href
+      let currentHost = parsed.hostname
       let currentMethod = (init.method || (init.body != null ? "POST" : "GET")).toUpperCase()
       let currentBody: string | Buffer | undefined =
         init.body != null && currentMethod !== "GET" && currentMethod !== "HEAD"
@@ -399,7 +441,7 @@ export class ModuleHostRuntime {
       for (;;) {
         const fetchInit: RequestInit = {
           method: currentMethod,
-          headers,
+          headers: applyCfForHost(currentHost),
           timeout: Math.ceil(timeoutMs / 1000),
           signal: controller.signal,
           // Scripting 原生 handleRedirect 返回 nextReq 在 HTTP/2 301/302 跳转时会触发「网络连接已中断。」；
@@ -419,16 +461,17 @@ export class ModuleHostRuntime {
           if (redirectHops > 5) {
             throw new Error(`${this.manifest.name} 重定向次数过多`)
           }
-          let nextUrl: string
+          let nextParsed: URL
           try {
-            nextUrl = new URL(loc, currentUrl).href
-          } catch {
+            const nextHref = new URL(loc, currentUrl).href
+            nextParsed =
+              init.requireModuleAllowlist !== false
+                ? assertModuleAllowedUrl(nextHref, this.manifest.hosts)
+                : validateExternalHttpUrl(nextHref, false)
+          } catch (err) {
+            if (err instanceof Error && err.message.includes("模块清单未声明")) throw err
+            if (err instanceof Error && err.message.includes("禁止访问")) throw err
             throw new Error(`${this.manifest.name} 重定向地址无效`)
-          }
-          if (init.requireModuleAllowlist !== false) {
-            assertModuleAllowedUrl(nextUrl, this.manifest.hosts)
-          } else {
-            validateExternalHttpUrl(nextUrl, false)
           }
           if (res.status === 301 || res.status === 302 || res.status === 303) {
             if (currentMethod !== "GET" && currentMethod !== "HEAD") {
@@ -436,7 +479,8 @@ export class ModuleHostRuntime {
               currentBody = undefined
             }
           }
-          currentUrl = nextUrl
+          currentUrl = nextParsed.href
+          currentHost = nextParsed.hostname
           continue
         }
         break
@@ -446,11 +490,18 @@ export class ModuleHostRuntime {
       const finalUrl = res.url || currentUrl
       const preview = status >= 400 ? Buffer.from(buf.subarray(0, 8192)).toString("utf8") : ""
       if (!init._cfRetried && isCloudflareChallenge(status, res.headers, preview)) {
+        cfTargetUrl = currentUrl
+        clearCfSession(currentHost)
         clearCfSession(parsed.hostname)
         needCfSolve = true
       } else {
         if (status >= 200 && status < 300) {
-          this.preferredSiteUrl = `${parsed.protocol}//${parsed.host}`
+          try {
+            const finalParsed = new URL(finalUrl)
+            this.preferredSiteUrl = `${finalParsed.protocol}//${finalParsed.host}`
+          } catch {
+            this.preferredSiteUrl = `${parsed.protocol}//${parsed.host}`
+          }
         }
         return {
           status,
@@ -465,7 +516,7 @@ export class ModuleHostRuntime {
     }
 
     if (needCfSolve) {
-      const solved = await solveCloudflareChallenge(parsed.href, this.manifest.name)
+      const solved = await solveCloudflareChallenge(cfTargetUrl, this.manifest.name)
       if (solved) {
         return await this.safeFetchHop(rawUrl, { ...init, _cfRetried: true })
       }
