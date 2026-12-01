@@ -29,7 +29,7 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
   /** 读设置：已保存文件值优先，其次 localStorage */
   function cfg(k, d) {
     try {
-      if (HAS_SAVED && SAVED_CFG[k] != null && SAVED_CFG[k] !== "") return String(SAVED_CFG[k]);
+      if (HAS_SAVED && SAVED_CFG && SAVED_CFG[k] != null) return String(SAVED_CFG[k]);
     } catch (eCfg) {}
     return ls(k, d);
   }
@@ -54,7 +54,15 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
       if (_fileSaveTimer) clearTimeout(_fileSaveTimer);
       _fileSaveTimer = setTimeout(function () {
         _fileSaveTimer = 0;
-        postSettingsToFile(currentSettingsSnapshot());
+        var snap = currentSettingsSnapshot();
+        postSettingsToFile(snap).then(function (j) {
+          if (j && j.ok) {
+            try {
+              if (typeof SAVED_CFG === "object" && SAVED_CFG) Object.assign(SAVED_CFG, snap);
+              HAS_SAVED = true;
+            } catch (e) {}
+          }
+        });
       }, 250);
     } catch (e) {}
   }
@@ -63,6 +71,7 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     try {
       return fetch("/settings/save", {
         method: "POST",
+        cache: "no-store",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(snap || {}),
       }).then(function (r) { return r.json(); });
@@ -111,8 +120,12 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     // 只有落盘成功才清掉「未保存」标识
     postSettingsToFile(snap).then(function (j) {
       if (j && j.ok) {
+        try {
+          if (typeof SAVED_CFG === "object" && SAVED_CFG) Object.assign(SAVED_CFG, snap);
+          HAS_SAVED = true;
+        } catch (e) {}
         markSettingsDirty(false);
-        toast("设置已保存，下次启动生效");
+        toast("设置已保存");
       } else {
         toast("保存失败，请重试");
       }
@@ -184,6 +197,8 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
       { id: "changqing", name: "淡月疏星", platform: "qq", platforms: ["qq", "netease", "kugou", "kuwo", "migu"], type: "api", url: "https://yinyue.haitangw.net", enabled: true, builtin: true },
       // 屿溪-终章：musicserver.haitangw.cc 统一 resolve-url（支持母带档）
       { id: "yuxi", name: "雾隐青山", platform: "qq", platforms: ["qq", "netease", "kugou", "kuwo", "migu"], type: "api", url: "https://musicserver.haitangw.cc", enabled: true, builtin: true },
+      // 酷我车机官方直连：nmobi.kuwo.cn（支持无损flac / 4000k高品质）
+      { id: "kuwo", name: "空山新雨", platform: "kuwo", platforms: ["kuwo", "qq", "netease", "kugou", "migu"], type: "api", url: "https://nmobi.kuwo.cn", enabled: true, builtin: true },
     ];
     saveJSON("aq_sources", S.sources);
   } else {
@@ -192,21 +207,29 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
       var changed = false;
       var hasCq = false;
       var hasYuxi = false;
+      var hasKw = false;
       (S.sources || []).forEach(function (s) {
         if (!s) return;
+        var isKw = s.id === "kuwo" || /空山新雨|酷我车机|nmobi\.kuwo\.cn/i.test(String(s.name || "") + (s.url || ""));
         var isNx = s.id === "nianxin" || /念心|松间听雨|nianxin/i.test(s.name || "");
         var isYnx = s.id === "ynx" || /玉宁熙|星河入梦|yuafeng/i.test(String(s.name || "") + (s.url || ""));
         var isYuxi = s.id === "yuxi" || /屿溪|雾隐青山|yuxi|新裤子|终章|musicserver\.haitangw\.cc/i.test(String(s.name || "") + (s.url || "") + (s.jsUrl || "") + (s.fromFile || ""));
         var isCq = !isYuxi && (s.id === "changqing" || /长青|淡月疏星|changqing|元力菌|yinyue\.haitangw\.net/i.test(String(s.name || "") + (s.url || "") + (s.jsUrl || "")));
         if (isCq) hasCq = true;
         if (isYuxi) hasYuxi = true;
-        if (isNx || isYnx || isCq || isYuxi) {
+        if (isKw) hasKw = true;
+        if (isNx || isYnx || isCq || isYuxi || isKw) {
           var need = ["qq", "netease", "kugou", "kuwo", "migu"];
           var cur = Array.isArray(s.platforms) ? s.platforms.slice() : (s.platform ? [s.platform] : []);
           need.forEach(function (p) {
             if (cur.indexOf(p) < 0) { cur.push(p); changed = true; }
           });
           s.platforms = cur;
+          if (isKw) {
+            if (s.name !== "空山新雨") { s.name = "空山新雨"; changed = true; }
+            if (s.url !== "https://nmobi.kuwo.cn") { s.url = "https://nmobi.kuwo.cn"; changed = true; }
+            if (s.id !== "kuwo") { s.id = "kuwo"; changed = true; }
+          }
           if (isYnx && !s.url) { s.url = "https://v.yuafeng.cn"; changed = true; }
           if (isNx && !s.url) { s.url = "https://mcp.nianxinxz.com"; changed = true; }
           if (isYnx && s.name !== "星河入梦") { s.name = "星河入梦"; changed = true; }
@@ -238,9 +261,86 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
         S.sources.push({ id: "yuxi", name: "雾隐青山", platform: "qq", platforms: ["qq", "netease", "kugou", "kuwo", "migu"], type: "api", url: "https://musicserver.haitangw.cc", enabled: true, builtin: true });
         changed = true;
       }
+      if (!hasKw) {
+        S.sources.push({ id: "kuwo", name: "空山新雨", platform: "kuwo", platforms: ["kuwo", "qq", "netease", "kugou", "migu"], type: "api", url: "https://nmobi.kuwo.cn", enabled: true, builtin: true });
+        changed = true;
+      }
       if (changed) saveJSON("aq_sources", S.sources);
     } catch (eMig) {}
   }
+
+  /* ========== 音源库：pdone/lx-music-source（首次启动自动导入一次） ==========
+     脚本不落本地（部分 >400KB，且会撑爆 localStorage），播放时按 jsUrl 按需下载并缓存内存 */
+  var LX_LIB_BASE = "https://raw.githubusercontent.com/pdone/lx-music-source/main/";
+  /* 额外单源仓库（不走 pdone 目录结构） */
+  var LX_LIB_EXTRA = [
+    ["lxp_cdy_xinghai", "星海(cdyUuu)", "https://raw.githubusercontent.com/cdyUuu/lx-music-xinghai-source/main/xinghai-music-source.js"],
+  ];
+  var LX_LIB = [
+    ["changqing", "长青SVIP"],
+    ["feichangdao", "非常刀"],
+    ["fish", "fish_music"],
+    ["flower", "野花"],
+    ["grass", "野草"],
+    ["helloworld", "HelloWorld"],
+    ["huanyin", "幻音"],
+    ["huibq", "Huibq"],
+    ["hyw", "HYW公益版"],
+    ["ikun", "ikun"],
+    ["jiexiang", "杰翔聚合"],
+    ["juhe", "聚合API(CF)"],
+    ["lx", "独家音源"],
+    ["qdy", "全豆要聚合"],
+    ["qingliang", "轻量音源"],
+    ["sixyin", "六音"],
+    ["suyin", "溯音"],
+    ["xinghai", "星海"],
+    ["xinglan", "星澜聚合"],
+    ["yuningxi", "玉宁熙Pro"],
+  ];
+
+  function seedLxLibrary() {
+    try {
+      var haveUrl = Object.create(null);
+      var haveId = Object.create(null);
+      (S.sources || []).forEach(function (s) {
+        if (!s) return;
+        if (s.jsUrl) haveUrl[String(s.jsUrl)] = 1;
+        if (s.id) haveId[String(s.id)] = 1;
+      });
+      var items = LX_LIB.map(function (it) {
+        return { id: "lxp_" + it[0], name: it[1], url: LX_LIB_BASE + it[0] + "/latest.js" };
+      }).concat(LX_LIB_EXTRA.map(function (it) {
+        return { id: it[0], name: it[1], url: it[2] };
+      }));
+      var added = 0;
+      items.forEach(function (it) {
+        var fk = "aq_lxlib_" + it.id;
+        var known = haveId[it.id] || haveUrl[it.url];
+        var seen = false;
+        try { seen = localStorage.getItem(fk) === "1"; } catch (eF) {}
+        // 曾导入过（即使后来手动删除）：不再自动加回
+        if (seen) return;
+        if (known) { try { localStorage.setItem(fk, "1"); } catch (eK1) {} return; }
+        S.sources.push({
+          id: it.id,
+          name: it.name,
+          platform: "qq",
+          platforms: ["qq", "netease", "kugou", "kuwo", "migu"],
+          type: "js",
+          url: "",
+          jsUrl: it.url,
+          enabled: true,
+          builtin: false,
+          lxlib: true,
+        });
+        try { localStorage.setItem(fk, "1"); } catch (eK2) {}
+        added++;
+      });
+      if (added) saveJSON("aq_sources", S.sources);
+    } catch (eSeed) {}
+  }
+  seedLxLibrary();
   // 启动时清掉残留的「测试中」运行态（刷新/中断测试会把 _testing 写进 localStorage）
   try {
     var _srcDirty = false;
@@ -397,11 +497,16 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     var start = QUALITY_ORDER.indexOf(fromQ || S.quality || "flac");
     if (start < 0) start = QUALITY_ORDER.indexOf("flac");
     if (start < 0) start = 0;
-    // 最多降 3 档，避免 5 次全链解析拖到半分钟
-    var list = QUALITY_ORDER.slice(start, start + 3);
-    // 母带\/Hi-Res 拿不到真档时必须落到无损，不能直接放弃
-    if (list.indexOf("flac") < 0) list.push("flac");
-    return list;
+    // 母带/Hi-Res/24bit：先要高档，拿不到直接降到无损→320k→128k，绝不静音
+    if (start <= 2) {
+      var hi = [QUALITY_ORDER[start], "flac", "320k", "128k"];
+      return hi.filter(function (v, idx) { return hi.indexOf(v) === idx; });
+    }
+    var tail = QUALITY_ORDER.slice(start);
+    if (tail.indexOf("128k") < 0) tail.push("128k");
+    // 保留至多 4 档（含 128k 保底）避免无效轮次过长
+    if (tail.length > 4) tail = tail.slice(0, 3).concat(["128k"]);
+    return tail;
   }
   /**
    * 从真实 CDN URL 推断音质（比接口声明更可靠）。
@@ -643,6 +748,40 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     var ms = (opt.timeout != null ? opt.timeout : 5) * 1000;
     var headers = Object.assign({ Accept: "application/json,text/plain,*/*" }, opt.headers || {});
     try { delete headers["User-Agent"]; delete headers["user-agent"]; } catch (eU) {}
+
+    // 原生桥模式（iOS Scripting __aqHttpPush / FongMi / AQNative）：无 CORS，极速原生直连
+    if (typeof hasNativeHttpBridge === "function" && hasNativeHttpBridge() && typeof nativeHttpRequest === "function") {
+      var nSec = Math.max(2, Math.round(ms / 1000));
+      var nHeaders = Object.assign({}, headers);
+      var nBody = opt.body;
+      if (nBody != null && typeof nBody === "object" && !(typeof FormData !== "undefined" && nBody instanceof FormData)) {
+        if (!nHeaders["Content-Type"] && !nHeaders["content-type"]) nHeaders["Content-Type"] = "application/json";
+        try { nBody = JSON.stringify(nBody); } catch (eJb) {}
+      }
+      return nativeHttpRequest(url, {
+        method: opt.method || "GET",
+        headers: nHeaders,
+        body: nBody,
+        timeout: nSec
+      }).then(function (t) {
+        if (t && String(t).trim().length > 0) {
+          var d = parseLooseJson(t);
+          return d;
+        }
+        return doFetch(url, ms).catch(function () {
+          if (opt.noProxy) return null;
+          var pu = "https://corsproxy.io/?" + encodeURIComponent(url);
+          return doFetch(pu, Math.min(ms, 4000)).catch(function () { return null; });
+        });
+      }).catch(function () {
+        return doFetch(url, ms).catch(function () {
+          if (opt.noProxy) return null;
+          var pu = "https://corsproxy.io/?" + encodeURIComponent(url);
+          return doFetch(pu, Math.min(ms, 4000)).catch(function () { return null; });
+        });
+      });
+    }
+
     function doFetch(u, tms) {
       var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       var to = setTimeout(function () {
@@ -949,13 +1088,14 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
 
   function hasNativeHttpBridge() {
     try {
+      if (typeof window.__aqHttpPush === "function") return true;
       if (isWebToAppBridge()) return true;
       if (window.AQNative && (typeof window.AQNative.request === "function" || typeof window.AQNative.req === "function" || typeof window.AQNative.http === "function")) return true;
       if (window.fm && (typeof window.fm.req === "function" || typeof window.fm.request === "function" || typeof window.fm.http === "function")) return true;
       if (window.Fm && (typeof window.Fm.req === "function" || typeof window.Fm.request === "function")) return true;
       if (window.android && (typeof window.android.req === "function" || typeof window.android.request === "function" || typeof window.android.http === "function")) return true;
       if (window.Android && (typeof window.Android.req === "function" || typeof window.Android.request === "function" || typeof window.Android.http === "function")) return true;
-      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.aqHttp) return true;
+      if (window.webkit && window.webkit.messageHandlers && (window.webkit.messageHandlers.aqHttp || window.webkit.messageHandlers.http)) return true;
       if (window.Capacitor && window.Capacitor.Plugins && (window.Capacitor.Plugins.CapacitorHttp || window.Capacitor.Plugins.Http)) return true;
       if (typeof window.cordova !== "undefined" && window.cordova.plugin && window.cordova.plugin.http) return true;
     } catch (e) {}
@@ -4847,15 +4987,12 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
           try {
             var dUrl = await resolveBySource(defSrc, song, mid, forceQ);
             if (dUrl && /^https?:\/\//i.test(String(dUrl))) {
-              var dQ = detectQualityFromUrl(dUrl);
-              var dOk = forceQ ? (dQ ? qualityMeets(dQ, forceQ) : false) : true;
-              if (dOk) {
-                try {
-                  S.playSrcId = defSrc.id || defSrc.name || "";
-                  if (song) song._playSrcId = S.playSrcId;
-                } catch (eW) {}
-                return dUrl;
-              }
+              // 音质作为偏好，拿到合法播放地址即接受，不再丢弃
+              try {
+                S.playSrcId = defSrc.id || defSrc.name || "";
+                if (song) song._playSrcId = S.playSrcId;
+              } catch (eW) {}
+              return dUrl;
             }
           } catch (eDef) {
             console.warn("[default-src] fail", defId, eDef);
@@ -4870,6 +5007,14 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
   }
 
   function raceOrStrict(list, song, mid, forceQ) {
+    // 全源冷却兜底：若整批源都在冷却，强制解冻，避免“全都跳过”导致完全无法播放
+    var _plat0 = (song && song.source) || S.platform || "qq";
+    list = list || [];
+    var _usable = list.filter(function (x) { return !srcCoolingDown(x, _plat0); });
+    if (list.length && !_usable.length) {
+      console.warn("[src-cooldown] all cooling, force thaw " + list.length + "@" + _plat0);
+      list.forEach(function (x) { srcMarkOk(x); });
+    }
     var needStrict = forceQ === "master" || forceQ === "hires" || forceQ === "flac24bit";
     if (needStrict) {
       return (async function () {
@@ -4879,11 +5024,7 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
             var url = await resolveBySource(src, song, mid, forceQ);
             if (!url) continue;
             var actual = detectQualityFromUrl(url);
-            // 严格档：必须能认出真实档位且达标，认不出就不算母带
-            if (!actual || !qualityMeets(actual, forceQ)) {
-              console.warn("[strict] reject", src.name || src.id, forceQ, "got", actual || "unknown");
-              continue;
-            }
+            // 音质只作请求偏好，不再因未达标丢弃地址
             try {
               S.playSrcId = src.id || src.name || "";
               if (song) song._playSrcId = S.playSrcId;
@@ -4906,13 +5047,7 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
           .then(function (url) {
             if (settled) return;
             if (url) {
-              var actual = detectQualityFromUrl(url);
-              if (forceQ && actual && !qualityMeets(actual, forceQ)) {
-                console.warn("[race] reject", src.name || src.id, forceQ, actual);
-                left--;
-                if (left <= 0) resolve(null);
-                return;
-              }
+              // 音质只作请求偏好，拿到可用地址直接接受
               settled = true;
               try {
                 S.playSrcId = src.id || src.name || "";
@@ -4993,11 +5128,8 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
         if (url) {
           var detQ = detectQualityFromUrl(url);
           var actual = detQ || q;
-          var strictQ = (q === "master" || q === "hires" || q === "flac24bit");
-          if (detQ ? qualityMeets(detQ, q) : !strictQ) {
-            return { url: url, quality: actual, requested: q, via: songPlat };
-          }
-          console.warn("[resolve] quality not meet", q, "got", actual);
+          // 拿到地址即接受，后续由实际音频档位回显并提示回落
+          return { url: url, quality: actual, requested: q, via: songPlat };
         }
       } catch (e1) {
         console.warn("[resolve] same-plat fail", songPlat, e1);
@@ -5500,6 +5632,26 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     return pack;
   }
 
+  /* 音源库脚本按需拉取：只在内存缓存，不写 localStorage（fish 等 >400KB） */
+  var _lxScriptTextCache = Object.create(null);
+  async function getLxScriptText(src) {
+    if (!src) return "";
+    if (src.script) return src.script;
+    if (src.lxScript) return src.lxScript;
+    var u = String(src.jsUrl || "").trim();
+    if (!u) return "";
+    if (_lxScriptTextCache[u]) return _lxScriptTextCache[u];
+    try {
+      var txt = await fetchJsScript(u);
+      if (!txt || txt.length < 30) return "";
+      _lxScriptTextCache[u] = txt;
+      return txt;
+    } catch (eGet) {
+      console.warn("[lx-lib] fetch script fail", src.name || u, eGet);
+      return "";
+    }
+  }
+
   async function runLxPluginMusicUrl(scriptText, song, quality) {
     if (!scriptText || scriptText.length < 30) return null;
     var songPlat = (song && song.source) || "qq";
@@ -5575,7 +5727,71 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     }
   }
 
-async function resolveBySource(src, song, mid, forceQ) {
+/* —— 死源熔断：某源连续失败后进入冷却，避免每次播放都把失效源并行砸一遍 —— */
+  var _srcFailMap = {};
+  var _SRC_FAIL_LIMIT = 5;
+  var _SRC_COOL_MS = 90000;
+  function _srcKey(src, plat) {
+    var k = String((src && (src.id || src.name)) || "");
+    if (k && plat) k += "@" + plat;
+    return k;
+  }
+  function srcCoolingDown(src, plat) {
+    var k = _srcKey(src, plat);
+    if (!k) return false;
+    var st = _srcFailMap[k];
+    if (!st || !st.fails) return false;
+    if (Date.now() - (st.last || 0) >= _SRC_COOL_MS) {
+      _srcFailMap[k] = { fails: 0, last: 0 };
+      return false;
+    }
+    return st.fails >= _SRC_FAIL_LIMIT;
+  }
+  function srcMarkFail(src, weight, plat) {
+    var k = _srcKey(src, plat);
+    if (!k) return;
+    var st = _srcFailMap[k] || (_srcFailMap[k] = { fails: 0, last: 0 });
+    st.fails += weight || 1;
+    st.last = Date.now();
+    if (st.fails >= _SRC_FAIL_LIMIT) console.warn("[src-cooldown]", k, "fails=" + st.fails);
+  }
+  function srcMarkOk(src, plat) {
+    var base = _srcKey(src);
+    if (!base) return;
+    if (plat) {
+      if (_srcFailMap[base + "@" + plat]) _srcFailMap[base + "@" + plat] = { fails: 0, last: 0 };
+      return;
+    }
+    // 不指定平台 = 整体解冻（全源冷却时的兜底）
+    Object.keys(_srcFailMap).forEach(function (k) {
+      if (k === base || k.indexOf(base + "@") === 0) _srcFailMap[k] = { fails: 0, last: 0 };
+    });
+  }
+  async function resolveBySource(src, song, mid, forceQ) {
+    if (!src) return null;
+    var _plat = (song && song.source) || S.platform || "qq";
+    if (srcCoolingDown(src, _plat)) {
+      console.info("[src-cooldown] skip", _srcKey(src, _plat));
+      return null;
+    }
+    var _out = null;
+    try {
+      _out = await _resolveBySourceRaw(src, song, mid, forceQ);
+    } catch (eRs) {
+      srcMarkFail(src, 2, _plat);
+      throw eRs;
+    }
+    if (_out && /^https?:\/\//i.test(String(_out))) srcMarkOk(src, _plat);
+    else {
+      // 平台不支持 = 没轮到它，不算故障，不计入熔断
+      var _plats = (typeof srcPlatforms === "function") ? srcPlatforms(src) : [];
+      var _canPlat = !_plats.length || _plats.indexOf("all") >= 0 || _plats.indexOf(_plat) >= 0;
+      if (_canPlat) srcMarkFail(src, 1, _plat);
+    }
+    return _out;
+  }
+
+  async function _resolveBySourceRaw(src, song, mid, forceQ) {
     if (!src) return null;
     var q = forceQ || S.quality || "flac";
     mid = cleanPlayMid(song, mid);
@@ -5586,6 +5802,35 @@ async function resolveBySource(src, song, mid, forceQ) {
     if (srcPlats.length && srcPlats.indexOf("all") < 0 && srcPlats.indexOf(songPlat) < 0) {
       // 仅当源只接了单一平台且与歌曲不符时跳过；多平台源按歌曲平台选路径
       if (srcPlats.length === 1 && srcPlats[0] !== songPlat) return null;
+    }
+
+    // 音源库（pdone/lx-music-source）：直接走 LX 运行时，脚本按需下载
+    if (src.lxlib) {
+      try {
+        var libText = await getLxScriptText(src);
+        if (!libText) return null;
+        var libUrl = await runLxPluginMusicUrl(libText, song, q);
+        if (libUrl && /^https?:\/\//i.test(String(libUrl))) {
+          var libOut = String(libUrl).trim().replace(/^http:\/\//i, "https://");
+          var libDet = detectQualityFromUrl(libOut);
+          // 中转式地址（如 kwplay.php?q=flac）认不出真实档位：高音质请求先探 Content-Type，避免 mp3 冒充无损
+          if (!libDet && /^(flac|hires|flac24bit|master)$/i.test(String(q)) && typeof window.__aqMediaInfo === "function") {
+            try {
+              var libInfo = await window.__aqMediaInfo(libOut, {});
+              var libMime = String((libInfo && (libInfo.mime || libInfo.contentType)) || "").toLowerCase();
+              if (/flac/.test(libMime)) libDet = "flac";
+              else if (/mpeg|mp3|aac|m4a/.test(libMime)) {
+                console.warn("[lx-lib] lossy only", src.name || src.id, q, libMime);
+                return null;
+              }
+            } catch (eMi) {}
+          }
+          return libDet ? tagPlayUrl(libOut, libDet) : libOut;
+        }
+      } catch (eLib) {
+        console.warn("[lx-lib]", src.name || src.id, eLib);
+      }
+      return null;
     }
 
     // 屿溪优先于长青（两者域名都含 haitangw，避免误匹配）
@@ -5702,9 +5947,9 @@ async function resolveBySource(src, song, mid, forceQ) {
     }
 
     // 第三方 LX 脚本源：走轻量运行时（长青已在上方短路）
-    if (src && (src.script || src.lxScript || (src.type === "js" && src._script))) {
+    if (src && (src.script || src.lxScript || src.jsUrl || (src.type === "js" && src._script))) {
       try {
-        var sc = src.script || src.lxScript || src._script;
+        var sc = src.script || src.lxScript || src._script || (src.jsUrl ? await getLxScriptText(src) : "");
         var lxUrl = await runLxPluginMusicUrl(sc, song, forceQ);
         if (lxUrl) {
           // 兜底：脚本若仍返回 http 中转站，强制升 HTTPS
@@ -5721,6 +5966,53 @@ async function resolveBySource(src, song, mid, forceQ) {
         var lxUrl2 = await runLxPluginMusicUrl(S.lxScript, song, forceQ);
         if (lxUrl2) return String(lxUrl2).replace(/^http:\/\//i, "https://");
       } catch (eLx2) {}
+    }
+
+    // 空山新雨：酷我车机官方直连无损
+    if ((src.id === "kuwo" || /空山新雨|酷我车机/i.test(src.name || "")) && songPlat === "kuwo") {
+      var kwBr0 = ({
+        "64k": "128kmp3",
+        "128k": "128kmp3",
+        "192k": "320kmp3",
+        "320k": "320kmp3",
+        flac: "2000kflac",
+        flac24bit: "4000kflac",
+        hires: "4000kflac",
+        master: "4000kflac",
+      })[q] || "2000kflac";
+      var uid0 = String(Math.floor(Math.random() * 0xffffff));
+      var kwRid0 = String((song && (song.songmid || song.rid || song.id)) || mid).replace(/^(kw_|MUSIC_)/i, "").trim();
+      if (!/^\d+$/.test(kwRid0)) return null;
+      var kwUrl0 =
+        "https://nmobi.kuwo.cn/mobi.s?f=web&source=kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk" +
+        "&type=convert_url_with_sign&rid=" + encodeURIComponent(kwRid0) +
+        "&br=" + encodeURIComponent(kwBr0) +
+        "&user=" + uid0 + "&loginUid=" + uid0;
+      try {
+        var kwRes0 = await reqFetch(kwUrl0, { timeout: 6 });
+        var kwPlay0 = (kwRes0 && kwRes0.data && kwRes0.data.url) || (kwRes0 && kwRes0.url) || "";
+        if (!kwPlay0 && typeof kwRes0 === "string") {
+          var mKw0 = kwRes0.match(/https?:\/\/[^\s"'<>]+/i);
+          if (mKw0) kwPlay0 = mKw0[0];
+        }
+        if (!kwPlay0 && kwRes0 && kwRes0._text) {
+          var mKw02 = String(kwRes0._text).match(/https?:\/\/[^\s"'<>]+/i);
+          if (mKw02) kwPlay0 = mKw02[0];
+        }
+        if (kwPlay0 && String(kwPlay0) !== "None" && /^https?:/i.test(String(kwPlay0))) {
+          kwPlay0 = String(kwPlay0).split("?")[0];
+          kwPlay0 = kwPlay0.replace(/^http:\/\//i, "https://");
+          var kwD0 = (kwRes0 && kwRes0.data) || {};
+          var kwRealBr = parseInt(String(kwD0.bitrate || "").replace(/[^\d]/g, ""), 10) || 0;
+          var kwRealFmt = String(kwD0.format || "").toLowerCase();
+          var kwQ0 = kwRealFmt === "flac"
+            ? (kwRealBr >= 2400 ? (q === "master" ? "master" : "hires") : "flac")
+            : (kwRealBr >= 320 ? "320k" : kwRealBr >= 192 ? "192k" : "128k");
+          return tagPlayUrl(kwPlay0, kwQ0);
+        }
+      } catch (eKw0) {
+        console.warn("[kuwo-car]", eKw0);
+      }
     }
 
     // 玉宁熙 Pro：对齐 LX 脚本 — QQ / 网易 / 酷我 / 酷狗 / 咪咕
@@ -5884,6 +6176,14 @@ async function resolveBySource(src, song, mid, forceQ) {
         try {
           var kwRes = await reqFetch(kwUrl, { timeout: 5 });
           var kwPlay = (kwRes && kwRes.data && kwRes.data.url) || (kwRes && kwRes.url) || "";
+          if (!kwPlay && typeof kwRes === "string") {
+            var mKw = kwRes.match(/https?:\/\/[^\s"'<>]+/i);
+            if (mKw) kwPlay = mKw[0];
+          }
+          if (!kwPlay && kwRes && kwRes._text) {
+            var mKw2 = String(kwRes._text).match(/https?:\/\/[^\s"'<>]+/i);
+            if (mKw2) kwPlay = mKw2[0];
+          }
           // 车机接口版权拦截时会返回字符串 "None"
           if (kwPlay && String(kwPlay) !== "None" && /^https?:/i.test(String(kwPlay))) {
             kwPlay = String(kwPlay).split("?")[0];
@@ -10027,21 +10327,15 @@ function paintNow(song) {
     if (chain.length < 1) chain = all.slice();
 
     var lastId = (song && song._playSrcId) || S.playSrcId || "";
-    // 指定源优先；其余按列表顺序作为「拿不到就自动切」的备选
     var ordered = [];
     var j;
     if (targetId) {
-      for (j = 0; j < chain.length; j++) {
-        if ((chain[j].id || chain[j].name) === targetId) { ordered.push(chain[j]); break; }
+      for (j = 0; j < all.length; j++) {
+        if ((all[j].id || all[j].name) === targetId) { ordered.push(all[j]); break; }
       }
-    }
-    for (j = 0; j < chain.length; j++) {
-      var cid = chain[j].id || chain[j].name || "";
-      if (targetId && cid === targetId) continue;
-      ordered.push(chain[j]);
-    }
-    if (!ordered.length) ordered = chain.slice();
-    if (!targetId) {
+      if (!ordered.length) { toast("未找到指定音源"); return; }
+    } else {
+      ordered = chain.slice();
       var startIdx = 0;
       for (j = 0; j < ordered.length; j++) {
         if ((ordered[j].id || ordered[j].name) === lastId) { startIdx = (j + 1) % ordered.length; break; }
@@ -10067,6 +10361,7 @@ function paintNow(song) {
         for (var n = 0; n < ordered.length; n++) {
           var src = ordered[n];
           var srcId = src.id || src.name || ("src" + n);
+          if (targetId && srcId !== targetId) continue;
           // 轮换时跳过当前源；指定源不跳
           if (!targetId && ordered.length > 1 && srcId === lastId && n === 0) continue;
           var url = null;
@@ -10074,14 +10369,7 @@ function paintNow(song) {
             url = await resolveBySource(src, Object.assign({}, song), mid, q);
           } catch (eR) { url = null; }
           if (!url || !/^https?:\/\//i.test(String(url))) continue;
-          // 严格档位校验（与播放一致，软放行 flac 顶替母带）
-          try {
-            if (typeof qualityUrlPass === "function" && !qualityUrlPass(url, q)) {
-              var act = typeof detectQualityFromUrl === "function" ? detectQualityFromUrl(url) : "";
-              var soft = (q === "master" || q === "hires" || q === "flac24bit") && act === "flac";
-              if (!soft && act && typeof qualityMeets === "function" && !qualityMeets(act, q)) continue;
-            }
-          } catch (eQ) {}
+          // 拿到地址即放行尝试播放，支持音质自动降级回落
 
           tried++;
           try {
@@ -10116,7 +10404,12 @@ function paintNow(song) {
           }
         }
       }
-      toast(tried ? "其它音源暂不可播" : "未找到可播音源");
+      if (targetId) {
+        var tName = (ordered[0] && ordered[0].name) || targetId;
+        toast("「" + tName + "」取流失败，请换一个音源", 6000);
+      } else {
+        toast(tried ? "其它音源暂不可播" : "未找到可播音源");
+      }
     } finally {
       _srcSwitchBusy = false;
     }
@@ -10146,8 +10439,8 @@ function paintNow(song) {
     }
   }
 
-  /** 当前歌曲换平台：按歌名+歌手在下一站搜同源再播（QQ 不行 → 网易 → …） */
-  async function cycleSongPlatform() {
+  /** 当前歌曲换平台：按歌名+歌手在目标站/下一站搜同源再播（QQ / 网易 / 酷我 / 酷狗 / 咪咕） */
+  async function cycleSongPlatform(targetPlat) {
     if (_platSwitchBusy || _srcSwitchBusy) return;
     var song = S.queue && S.queue[S.idx];
     if (!song || !song.name) { toast("没有在播歌曲"); return; }
@@ -10160,24 +10453,40 @@ function paintNow(song) {
     else if (curPlat === "tx") curPlat = "qq";
     else if (["qq", "netease", "kuwo", "kugou", "migu"].indexOf(curPlat) < 0) curPlat = "qq";
 
-    var startIdx = 0;
-    for (var i = 0; i < PLAT_CYCLE.length; i++) {
-      if (PLAT_CYCLE[i].id === curPlat) { startIdx = (i + 1) % PLAT_CYCLE.length; break; }
+    var plan = [];
+    if (targetPlat) {
+      var tp = String(targetPlat).toLowerCase();
+      if (tp === "wy") tp = "netease";
+      else if (tp === "kw") tp = "kuwo";
+      else if (tp === "kg") tp = "kugou";
+      else if (tp === "mg") tp = "migu";
+      else if (tp === "tx") tp = "qq";
+      var tItem = PLAT_CYCLE.find(function (p) { return p.id === tp; });
+      if (tItem) plan.push(tItem);
+    } else {
+      var startIdx = 0;
+      for (var i = 0; i < PLAT_CYCLE.length; i++) {
+        if (PLAT_CYCLE[i].id === curPlat) { startIdx = (i + 1) % PLAT_CYCLE.length; break; }
+      }
+      for (var n = 0; n < PLAT_CYCLE.length; n++) {
+        var p = PLAT_CYCLE[(startIdx + n) % PLAT_CYCLE.length];
+        if (p.id === curPlat && PLAT_CYCLE.length > 1) continue;
+        plan.push(p);
+      }
     }
+    if (!plan.length) return;
 
     _platSwitchBusy = true;
     closeNpMorePop();
-    toast("正在切换平台…");
+    toast(targetPlat ? ("正在尝试切换到 " + plan[0].name + "…") : "正在切换平台…");
     var kw = (song.name + " " + (song.artist || "")).trim();
     var kw2 = String(song.name || "").trim();
     var keepT = 0;
     try { keepT = audio.currentTime || 0; } catch (eT) {}
 
     try {
-      for (var n = 0; n < PLAT_CYCLE.length; n++) {
-        var p = PLAT_CYCLE[(startIdx + n) % PLAT_CYCLE.length];
-        if (p.id === curPlat && PLAT_CYCLE.length > 1) continue;
-
+      for (var n = 0; n < plan.length; n++) {
+        var p = plan[n];
         var list = await searchOnPlatform(p.id, kw);
         if ((!list || !list.length) && kw2 && kw2 !== kw) {
           list = await searchOnPlatform(p.id, kw2);
@@ -10233,7 +10542,7 @@ function paintNow(song) {
           console.warn("[switchPlat] play fail", p.id, ePlay);
         }
       }
-      toast("其它平台暂无此曲");
+      toast(targetPlat ? (plan[0].name + " 暂无该歌曲") : "其它平台暂无此曲");
     } finally {
       _platSwitchBusy = false;
     }
@@ -10548,6 +10857,27 @@ function paintNow(song) {
     var curId = (song && song._playSrcId) || S.playSrcId || "";
     var defId = S.defaultSrcId || "";
 
+    if (_srcPickMode === "platform") {
+      var curPlat = String((song && song.source) || S.platform || "qq").toLowerCase();
+      if (curPlat === "wy") curPlat = "netease";
+      else if (curPlat === "kw") curPlat = "kuwo";
+      else if (curPlat === "kg") curPlat = "kugou";
+      else if (curPlat === "mg") curPlat = "migu";
+      else if (curPlat === "tx") curPlat = "qq";
+
+      PLAT_CYCLE.forEach(function (p) {
+        var isCur = p.id === curPlat;
+        box.appendChild(mkSrcRow({
+          id: p.id,
+          name: p.name + " 音乐",
+          sub: isCur ? "当前在播平台" : "点击换到此平台搜索同名曲",
+          current: isCur,
+          disabled: false,
+        }));
+      });
+      return;
+    }
+
     if (_srcPickMode === "default") {
       box.appendChild(mkSrcRow({
         id: "",
@@ -10573,12 +10903,16 @@ function paintNow(song) {
     });
   }
   function openSrcPicker(mode) {
-    _srcPickMode = mode === "default" ? "default" : "switch";
+    _srcPickMode = (mode === "default" || mode === "platform") ? mode : "switch";
     var mask = $("#npSrcMask");
     var box = $("#npSrcList");
     var title = $("#npSrcTitle");
     if (!mask || !box) return;
-    if (title) title.textContent = _srcPickMode === "default" ? "默认音源" : "选择音源";
+    if (title) {
+      if (_srcPickMode === "default") title.textContent = "默认音源";
+      else if (_srcPickMode === "platform") title.textContent = "选择歌曲平台";
+      else title.textContent = "选择音源";
+    }
     renderSrcPicker();
     mask.classList.add("open");
     mask.setAttribute("aria-hidden", "false");
@@ -10590,12 +10924,40 @@ function paintNow(song) {
     mask.setAttribute("aria-hidden", "true");
   }
   function pickSource(id) {
-    if (_srcPickMode === "default") {
-      applyDraft(function () { S.defaultSrcId = String(id || ""); });
-      syncDefaultSrcLabel();
+    if (_srcPickMode === "platform") {
       closeSrcPicker();
-      var nm = srcNameById(id);
-      toast(nm ? ("默认音源：" + nm) : "默认音源：自动");
+      if (!id) return;
+      cycleSongPlatform(id).catch(function (ePlat) {
+        console.warn(ePlat);
+        toast("切换平台失败");
+        _platSwitchBusy = false;
+      });
+      return;
+    }
+    if (_srcPickMode === "default") {
+      var newSrcId = String(id || "");
+      S.defaultSrcId = newSrcId;
+      try { localStorage.setItem("aq_play_src", newSrcId); } catch (e) {}
+      if (typeof SAVED_CFG === "object" && SAVED_CFG) SAVED_CFG["aq_play_src"] = newSrcId;
+      HAS_SAVED = true;
+      syncDefaultSrcLabel();
+      try { renderSrcList(); } catch (eRl) {}
+      closeSrcPicker();
+      var nm = srcNameById(newSrcId);
+      var snapNow = currentSettingsSnapshot();
+      postSettingsToFile(snapNow).then(function (j) {
+        if (j && j.ok) {
+          try { if (typeof SAVED_CFG === "object" && SAVED_CFG) Object.assign(SAVED_CFG, snapNow); } catch (eSg) {}
+          if (!_settingsDirty) markSettingsDirty(false);
+          toast(nm ? ("默认音源已保存：" + nm) : "默认音源已保存：自动");
+        } else {
+          markSettingsDirty(true);
+          toast(nm ? ("默认音源已选：" + nm + "（文件写入失败，请点保存设置）") : "默认音源已选：自动（文件写入失败）");
+        }
+      }).catch(function () {
+        markSettingsDirty(true);
+        toast(nm ? ("默认音源已选：" + nm + "（请点保存设置）") : "默认音源已选：自动");
+      });
       return;
     }
     closeSrcPicker();
@@ -10641,12 +11003,9 @@ function paintNow(song) {
     var sp = $("#npSwitchPlat");
     if (sp && !sp._bound) {
       sp._bound = true;
-      var onSp = withTapLock("npSwitchPlat", 600, function () {
-        cycleSongPlatform().catch(function (e) {
-          console.warn(e);
-          toast("切换平台失败");
-          _platSwitchBusy = false;
-        });
+      var onSp = withTapLock("npSwitchPlat", 500, function () {
+        closeNpMorePop();
+        openSrcPicker("platform");
       });
       sp.addEventListener("click", onSp);
       sp.addEventListener("touchend", onSp, { passive: false });
@@ -13624,7 +13983,15 @@ function renderHomePlaylists(list) {
         '<div class="src-actions"></div>' +
         "</div>" +
         '<div class="src-side">' + sideHtml + "</div>";
-      card.querySelector(".src-name").textContent = src.name;
+      var nameEl = card.querySelector(".src-name");
+      nameEl.textContent = src.name;
+      if (S.defaultSrcId && (src.id === S.defaultSrcId || src.name === S.defaultSrcId)) {
+        var defBadge = document.createElement("span");
+        defBadge.className = "np-src-badge";
+        defBadge.style.marginLeft = "6px";
+        defBadge.textContent = "默认";
+        nameEl.appendChild(defBadge);
+      }
       card.querySelector(".src-meta").innerHTML = platRowHtml;
       var sw = card.querySelector(".src-switch");
       sw.onclick = function (ev) {
@@ -13670,8 +14037,15 @@ function renderHomePlaylists(list) {
       if (src._testing) testBtn.disabled = true;
       if (!src.builtin) {
         mkBtn("删除", "danger", function () {
-          S.sources.splice(idx, 1);
+          var removed = S.sources.splice(idx, 1)[0];
           saveJSON("aq_sources", S.sources);
+          if (removed && S.defaultSrcId && (removed.id === S.defaultSrcId || removed.name === S.defaultSrcId)) {
+            S.defaultSrcId = "";
+            try { localStorage.setItem("aq_play_src", ""); } catch (eDs0) {}
+            if (typeof SAVED_CFG === "object" && SAVED_CFG) SAVED_CFG["aq_play_src"] = "";
+            try { syncDefaultSrcLabel(); } catch (eDs1) {}
+            try { postSettingsToFile(currentSettingsSnapshot()); } catch (eDs2) {}
+          }
           renderSrcList();
           try { syncPlatBtn(); } catch (e) {}
         });
@@ -13936,6 +14310,7 @@ function renderHomePlaylists(list) {
         }
         saveJSON("aq_sources", S.sources);
         renderSrcList();
+        try { syncDefaultSrcLabel(); } catch (eDs3) {}
         try { syncPlatBtn(); } catch (e2) {}
         closeSrcEditor();
         toast("已保存音源：" + name);

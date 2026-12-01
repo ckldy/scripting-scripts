@@ -117,6 +117,7 @@ async function nativeDownloadFile(params: any, webView: WebViewController): Prom
  *  所以设置另存为本地文件，启动时通过 /settings.js 下发给页面。 */
 const WEB_PORT = 17853
 const SETTINGS_FILE = Path.join(FileManager.appGroupDocumentsDirectory, "music_settings.json")
+const SETTINGS_FILE_FALLBACK = Path.join(Script.directory, "music_settings.json")
 const DOWNLOADS_DIR = Path.join(FileManager.appGroupDocumentsDirectory, "music_downloads")
 if (!FileManager.existsSync(DOWNLOADS_DIR)) {
   try { FileManager.createDirectorySync(DOWNLOADS_DIR, true) } catch (e) {}
@@ -144,12 +145,13 @@ function writeSavedDownloads(list: any[]): boolean {
 
 function readSavedSettings(): Record<string, string> {
   try {
-    if (!FileManager.existsSync(SETTINGS_FILE)) return {}
-    const obj = JSON.parse(FileManager.readAsStringSync(SETTINGS_FILE))
+    if (!FileManager.existsSync(SETTINGS_FILE) && !FileManager.existsSync(SETTINGS_FILE_FALLBACK)) return {}
+    const src = FileManager.existsSync(SETTINGS_FILE) ? SETTINGS_FILE : SETTINGS_FILE_FALLBACK
+    const obj = JSON.parse(FileManager.readAsStringSync(src))
     if (!obj || typeof obj !== "object") return {}
     const out: Record<string, string> = {}
     Object.keys(obj).forEach((k) => {
-      if (obj[k] != null && obj[k] !== "") out[k] = String(obj[k])
+      if (obj[k] != null) out[k] = String(obj[k])
     })
     return out
   } catch (e) {
@@ -159,7 +161,7 @@ function readSavedSettings(): Record<string, string> {
 }
 
 function hasSavedSettings(): boolean {
-  try { return FileManager.existsSync(SETTINGS_FILE) } catch (e) { return false }
+  try { return FileManager.existsSync(SETTINGS_FILE) || FileManager.existsSync(SETTINGS_FILE_FALLBACK) } catch (e) { return false }
 }
 
 /** 保存整份设置；返回是否成功 */
@@ -167,10 +169,16 @@ function writeSavedSettings(obj: any): boolean {
   try {
     const clean: Record<string, string> = {}
     Object.keys(obj || {}).forEach((k) => {
-      if (obj[k] != null && obj[k] !== "") clean[k] = String(obj[k])
+      if (obj[k] != null) clean[k] = String(obj[k])
     })
-    FileManager.writeAsStringSync(SETTINGS_FILE, JSON.stringify(clean))
-    return true
+    const text = JSON.stringify(clean)
+    try {
+      FileManager.writeAsStringSync(SETTINGS_FILE, text)
+      return true
+    } catch (ePrimary) {
+      FileManager.writeAsStringSync(SETTINGS_FILE_FALLBACK, text)
+      return true
+    }
   } catch (e) {
     console.warn("[settings] save fail: " + e)
     return false
@@ -346,7 +354,18 @@ async function main() {
     // POST /settings/save：registerAsyncHandler 能拿到 body（middleware 看不到 POST）
     s.registerAsyncHandler("/settings/save", async (req) => {
       let text = ""
-      try { text = req.body ? req.body.toDecodedString("utf8") : "" } catch (eB) { text = "" }
+      try { text = req.body ? (req.body.toRawString("utf-8") || "") : "" } catch (eB) { text = "" }
+      // 兼容 URL 编码表单或 text/plain 直接提交
+      if (!text && req.body && req.body.size > 0) {
+        try {
+          const f = req.parseUrlencodedForm()
+          if (f && f.length) {
+            const o: any = {}
+            f.forEach((it) => { o[it.key] = it.value })
+            text = JSON.stringify(o)
+          }
+        } catch (eF) {}
+      }
       let ok = false
       try {
         const obj = JSON.parse(text)
