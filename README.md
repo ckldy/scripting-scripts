@@ -6,14 +6,13 @@ Scripting (iOS) 小脚本合集。每个脚本独立目录、独立打包，互�
 
 | 脚本 | 版本 | 说明 | 安装链接 |
 |---|---|---|---|
-| LocalDNS（本地 DNS 服务） | 1.15.37 | 本地 DNS 与安全服务系统，v1.15.37 彻底解决后台运行假活挂起与 Surge 节点引导死锁：1) ProcessGuardian 校验 HttpServer/HTTPS 9443 真实运行态并接入 /health 环回探活，异常自动清理定时器并重建端口；2) SurgeService 自动从 [Proxy Group] policy-path 外部订阅提取全部代理节点域名写入 proxy_bootstrap，解除「节点域名↔境外 DoH」死锁；3) DnsResolver 为 SingleFlight 增加 9.5s 硬超时、CNAME 深度与环路保护，/dns-query 补全 Content-Length 与 Connection: close，SpeedChecker 增加全局并发限流；同时继承 v1.15.36 双端 YouTube 去广告能力（作者 vcncv，致敬 yyhoworks/LocalDNS 与 R 大） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2FLocalDNS.zip%22%5D) |
+| LocalDNS（本地 DNS 服务） | 1.15.22 | 本地 DNS 与安全服务系统，v1.15.22 同步上游 FJGIR / UI 2026.10.21.2 打包版控制台（新增审计日志目录）+ 智能测速选最快 IP、DoT/TCP 上游、IP 治理、per-client、DNS64、LRU/持久化缓存；原 v1.6.0 彻底瘦身去伪存真，砍掉虚假 L7 代理与伪切片清洗，回归纯粹极致的 DNS 核心：RFC 1035/3596 二进制 DNS wire 编解码、开箱即用 18.5 万条 AdGuard 广告与隐私追踪域名拦截 (返回 0.0.0.0)、四级内存缓存 (TTL 动态衰减与过期自愈响应)、Happy Eyeballs 多上游并发竞速解析、对齐上游 FJGIR / UI 2026.10.21.2 清单工作台 (支持名单备份与 7 天流量时序)、提供安全 DoH 与合规 Apple 原生加密 DNS 描述文件（作者 vcncv，致敬 yyhoworks/LocalDNS 与 R 大） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2FLocalDNS.zip%22%5D) |
 | 台风路径 | 2.3.1 | 实时台风路径、多机构预报与气象图层；主程序刷新后会同步重载用户小组件，大号组件地图缓存批处理仅重载一次 | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F台风路径.zip%22%5D) |
 | 黃豆短劇 | 1.2.0 | 浏览、搜索与收藏黃豆短劇内容，支持播放历史、剧集播放、上下滑切集与进度条 | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F黃豆短劇.zip%22%5D) |
 | NetRadio（网络收音机） | 1.0.1 | 全球 1000+ 公开网络电台（按 36 个国家/地区归类），黑胶唱机舞台、电平示波器、主题调色板与 iOS 原生后台/锁屏播控（基于 net-redio 移植，作者 vcncv） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2FNetRadio.zip%22%5D) |
 | 音乐大合集 | 1.2.0 | 多源聚合音乐播放器，支持 QQ/网易/酷狗/酷我/咪咕音源。v1.2.0 新增播放页原生流式下载与实时百分比/网速进度查看、资料库「已下载」专属面板与离线 Range 秒播管理、歌曲深度清洗防卡死；设置持久化保存、音源列表切换与默认音源、音源文件信息面板、真实音质识别（母带自动回落无损）、播放页窗口自适应与纯净歌词、多样式进度条与后台保活（作者 vcncv） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E9%9F%B3%E4%B9%90%E5%A4%A7%E5%90%88%E9%9B%86.zip%22%5D) |
 | 寒霜注入工具 2（本地破甲网关） | 1.2.8 | 本地提示词注入与 OpenAI/Anthropic 双协议网关：5190 管理网关 + 5195 原生 TCP 真流式端口，5195 现已支持 OpenAI 流式/非流式、/v1/models 探测与 Anthropic /v1/messages（含 thinking / text / tool_use 三种内容块），客户端把 Base URL 指到 5195 即可避免长任务首字节延迟导致的断流；5190 流式响应带 X-Hanshuang-Buffered-Stream 标记，缓冲计数见 /api/engines | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E5%AF%92%E9%9C%9C%E6%B3%A8%E5%85%A5%E5%B7%A5%E5%85%B7%202.zip%22%5D) |
 | ZakoProxy（AI 代理中转） | 1.4.3 | 基于 ckldy/ZakoProxyCLI 深度移植的自托管 AI API 中转代理。v1.4.3 关键修复：预设 Prompt 策略改为 **system + user 双通道注入** —— 尊重 system 的上游拿到最高优先级，丢弃 system 的 Gemini 逆向类适配层仍能从 user 拿到预设；两条通道各自幂等，消息数不膨胀。同时补齐 `Access-Control-Expose-Headers`（浏览器端终于能读到 `X-Zako-*` 诊断头）并新增 `X-Zako-Injected` / `X-Zako-Score`，审计日志记录 `injected_to` 通道。保留渠道前缀无关匹配、分层多维打分、秒级热重启，带流光毛玻璃双模界面、多账号故障转移熔断与 AES-256 本地加密（作者 vcncv） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2FZakoProxy.zip%22%5D) |
-| 小果影视（GuoApp） | 1.0.0 | 基于 Xanerix/guoapp 安全审计与重构的模块化多站源影视浏览与播放器。内置 Scripting 原生硬解 4K 播放器（VideoToolbox 硬件加速 + 自动回退、倍速/画中画/弹幕/横竖屏）、窗口自适应 3:4 整齐封面网格、AST 自动同步转异步兼容 guoapp-modules 在线仓库（SHA-256 校验）与本地 .zip 导入、追剧更新/分日历史、WebDAV 同步（密码存 Keychain）与全链路防 SSRF 加固 | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E5%B0%8F%E6%9E%9C%E5%BD%B1%E8%A7%86.zip%22%5D) |
 
 ## 📥 安装方法
 
@@ -155,16 +154,6 @@ Scripting (iOS) 小脚本合集。每个脚本独立目录、独立打包，互�
 - **安装链接**：[网页一键安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F黃豆短劇.zip%22%5D)
 - **App 直链**：`scripting://import_scripts?urls=https://raw.githubusercontent.com/ckldy/scripting-scripts/main/dist/黃豆短劇.zip`
 
-### 📺 小果影视 (GuoApp · 模块化多站源与 4K 硬解播放器)
-- **版本**：`1.0.0`（基于 `Xanerix/guoapp` 安全审计后移植）
-- **特性**：
-  - **Scripting 内置 4K 硬件解码播放器**：基于 `VideoPlaybackController` + `VideoPlaybackPlayer`，默认以 `native + hardware`（VideoToolbox）硬解 4K HEVC/H.264，支持不支持硬解流自动平滑回退 `auto`；集成 `SharedAudioSession`、横竖屏切换、0.75x–2.0x 倍速、画中画（PiP）、弹幕加载、自动连播与实时解码参数展示；
-  - **窗口自适应 3:4 封面网格**：发现页与搜索页采用 `GridItem.adaptive` 自适应列数与等高 3:4 裁剪卡片，iPhone/iPad/分屏下均保持整齐排列，支持限制级站源封面模糊保护；
-  - **模块化 JS 站源生态兼容**：内置 `acorn` AST 同步转异步引擎，直接运行 `guoapp-modules` CommonJS 模块，完整实现 `host` 网络、HTML 解析、P-256 ECDH、HKDF、AES-GCM/CBC、gzip 等能力；支持在线仓库 SHA-256 校验安装、本地 `.zip` 导入与 HTTPS 远程安装；
-  - **追剧、历史与安全加固**：追剧批量查更新、分日观看记录、WebDAV 同步（密码保存于系统 **Keychain**）与 JSON 备份；修复原版 `fetchPlaylist` 与重定向 SSRF 风险、移除 TLS 证书绕过，本地播放代理仅绑定 `127.0.0.1` 回环端口。
-- **安装链接**：[网页一键安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E5%B0%8F%E6%9E%9C%E5%BD%B1%E8%A7%86.zip%22%5D)
-- **App 直链**：`scripting://import_scripts?urls=https://raw.githubusercontent.com/ckldy/scripting-scripts/main/dist/%E5%B0%8F%E6%9E%9C%E5%BD%B1%E8%A7%86.zip`
-
 ## 🔄 更新
 
 - 重新导入最新的 zip 即覆盖更新（数据保存在本机，不受影响）。
@@ -189,6 +178,7 @@ scripting-scripts/
 | 仓库 | 说明 |
 |---|---|
 | [cpa-manager-plus-deploy](https://github.com/ckldy/cpa-manager-plus-deploy) | CPA 系统（CLIProxyAPI + CPA-Manager-Plus 面板）可复现部署模板：双容器 compose、nginx 反代、一键更新服务与安装/备份/还原脚本（纯模板，无真实密钥） |
+| 小果影视 | 1.0.0 | 多站源模块化影视浏览与播放器（由 Xanerix/guoapp 审计并安全迁移至 Scripting）：原生 4K 硬件解码播放器（VideoToolbox、PiP、倍速、弹幕、自动连播）、窗口自适应 3:4 等高封面网格、模块化 JS 站源生态（同步转异步、host 加密运行时、在线商店 / 本地 zip / HTTPS 导入）、追剧与观看记录、WebDAV 云同步与 Keychain 凭据隔离；安全修复 fetchPlaylist 多跳重定向 SSRF、本地代理仅绑 127.0.0.1 随机 Token、禁用证书校验绕过 | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E5%B0%8F%E6%9E%9C%E5%BD%B1%E8%A7%86.zip%22%5D) |
 
 ## ✍️ 新增脚本规范（保证互不影响）
 

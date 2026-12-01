@@ -30,10 +30,12 @@ export function isPrivateOrReservedHost(hostname: string): boolean {
     h === "::1" ||
     h === "::" ||
     h.startsWith("fe80:") ||
-    h.startsWith("fc") ||
-    h.startsWith("fd") ||
     h.startsWith("::ffff:")
   ) {
+    return true
+  }
+  // IPv6 ULA fc00::/7：必须含冒号才是 IPv6 字面量，否则 fcdn.*、fd7.* 这类 CDN 域名会被误判内网
+  if (h.includes(":") && (h.startsWith("fc") || h.startsWith("fd"))) {
     return true
   }
   if (/^\d+$/.test(h) || /^0x[0-9a-f]+$/i.test(h)) {
