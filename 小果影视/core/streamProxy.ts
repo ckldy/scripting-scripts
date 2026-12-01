@@ -2,6 +2,7 @@ import * as http from "node:http"
 import * as crypto from "node:crypto"
 import { Buffer } from "node:buffer"
 import { fetch } from "scripting"
+import { getCfSession } from "./cfSession"
 import { validateExternalHttpUrl } from "./security"
 import type { MediaResult } from "./types"
 
@@ -40,15 +41,155 @@ const MOBILE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024
 const MAX_IMAGE_CACHE = 120
+const ENCRYPTED_COVER_SOURCES = new Set(["yeguo", "huangguo-old", "huangguo-video", "huangguoai", "beabox", "heitao"])
+const COVER_AES_KEY = Uint8Array.from(Buffer.from("f5d965df75336270", "utf8"))
+const COVER_AES_IV = Uint8Array.from(Buffer.from("97b60394abc2fbe1", "utf8"))
+const COVER_XOR_KEY = Buffer.from("2019ysapp7527", "utf8")
 
-function needsDoubanImageProxy(rawUrl: string): boolean {
+function detectImageMime(buf: Buffer): string | null {
+  if (buf.length < 12) return null
+  if (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    return "image/png"
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg"
+  const head6 = buf.subarray(0, 6).toString("ascii")
+  if (head6 === "GIF87a" || head6 === "GIF89a") return "image/gif"
+  if (buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") {
+    return "image/webp"
+  }
+  if (buf.length >= 16 && buf.subarray(4, 8).toString("ascii") === "ftyp") {
+    const brand = buf.subarray(8, 12).toString("ascii")
+    if (brand === "avif" || brand === "avis") return "image/avif"
+    if (["heic", "heix", "hevc", "hevx", "mif1"].includes(brand)) return "image/heic"
+  }
+  return null
+}
+
+function decodeTextCover(buf: Buffer): { data: Buffer; mime: string } | null {
+  if (buf.length < 16) return null
+  const prefix = "data:"
+  for (let i = 0; i < prefix.length; i++) {
+    if ((buf[i] ^ 18) !== prefix.charCodeAt(i)) return null
+  }
+  const decoded = Buffer.from(buf)
+  const xorLimit = Math.min(4096, decoded.length)
+  for (let i = 0; i < xorLimit; i++) decoded[i] ^= 18
+  const text = decoded.toString("utf8")
+  const comma = text.indexOf(",")
+  if (comma < 0) return null
+  const header = text.slice(0, comma).toLowerCase()
+  if (!header.startsWith("data:image/") || !header.endsWith(";base64")) return null
+  const payload = text.slice(comma + 1).replace(/\s+/g, "")
+  const img = Buffer.from(payload, "base64")
+  const mime = detectImageMime(img)
+  return mime ? { data: img, mime } : null
+}
+
+function decodeCoverBuffer(buf: Buffer, fallbackCt: string): { data: Buffer; mime: string } | null {
+  const directMime = detectImageMime(buf)
+  if (directMime) return { data: buf, mime: directMime }
+
+  const textImg = decodeTextCover(buf)
+  if (textImg) return textImg
+
+  // AES-128-CBC (支持可选 "Salted__" 16 字节头与 PKCS7 去填充)
+  let encrypted = buf
+  if (encrypted.length > 16 && encrypted.subarray(0, 8).toString("ascii") === "Salted__") {
+    encrypted = encrypted.subarray(16)
+  }
+  if (encrypted.length >= 16 && encrypted.length % 16 === 0) {
+    const encBytes = Uint8Array.from(encrypted)
+    try {
+      const decipher = crypto.createDecipheriv("aes-128-cbc", COVER_AES_KEY, COVER_AES_IV)
+      const plain = Buffer.concat([decipher.update(encBytes), decipher.final()] as unknown as Uint8Array[])
+      const mime = detectImageMime(plain)
+      if (mime) return { data: plain, mime }
+    } catch {
+      try {
+        const decipher = crypto.createDecipheriv("aes-128-cbc", COVER_AES_KEY, COVER_AES_IV)
+        decipher.setAutoPadding(false)
+        const plain = Buffer.concat([decipher.update(encBytes), decipher.final()] as unknown as Uint8Array[])
+        const mime = detectImageMime(plain)
+        if (mime) return { data: plain, mime }
+      } catch {}
+    }
+  }
+
+  // XOR "2019ysapp7527" 前 100 字节
+  if (buf.length >= 12) {
+    const xorPlain = Buffer.from(buf)
+    const limit = Math.min(100, xorPlain.length)
+    for (let i = 0; i < limit; i++) {
+      xorPlain[i] ^= COVER_XOR_KEY[i % COVER_XOR_KEY.length]
+    }
+    const mime = detectImageMime(xorPlain)
+    if (mime) return { data: xorPlain, mime }
+  }
+
+  if (fallbackCt.startsWith("image/")) return { data: buf, mime: fallbackCt }
+  return null
+}
+
+function isDoubanImageHost(hostname: string): boolean {
+  const h = hostname.toLowerCase()
+  return h === "doubanio.com" || h.endsWith(".doubanio.com")
+}
+
+function isHanimeImageHost(hostname: string): boolean {
+  const h = hostname.toLowerCase()
+  return h === "hanime1.me" || h.endsWith(".hanime1.me") || h === "hembed.com" || h.endsWith(".hembed.com")
+}
+
+function isEncryptedCoverHost(hostname: string): boolean {
+  const h = hostname.toLowerCase()
+  return h === "vojggi.cn" || h.endsWith(".vojggi.cn")
+}
+
+function needsProxiedImage(rawUrl: string, sourceId?: string): boolean {
   try {
     const u = new URL(rawUrl.trim())
+    if (u.protocol !== "https:" && u.protocol !== "http:") return false
     const h = u.hostname.toLowerCase()
-    return (u.protocol === "https:" || u.protocol === "http:") && (h === "doubanio.com" || h.endsWith(".doubanio.com"))
+    if (sourceId && ENCRYPTED_COVER_SOURCES.has(sourceId)) return true
+    if (u.pathname.toLowerCase().endsWith(".txt")) return true
+    return isDoubanImageHost(h) || isHanimeImageHost(h) || isEncryptedCoverHost(h) || getCfSession(h) !== null
   } catch {
     return false
   }
+}
+
+async function fetchSafeWithRedirects(
+  rawUrl: string,
+  method: string,
+  headers: Record<string, string>,
+  timeoutSec: number
+): Promise<Awaited<ReturnType<typeof fetch>>> {
+  let currentUrl = rawUrl
+  let currentMethod = method
+  for (let hop = 0; hop <= 5; hop++) {
+    validateExternalHttpUrl(currentUrl, false)
+    const res = await fetch(currentUrl, {
+      method: currentMethod,
+      headers,
+      timeout: timeoutSec,
+      handleRedirect: async () => null,
+    })
+    const loc = res.headers.get("location")
+    if (res.status >= 300 && res.status < 400 && loc) {
+      if (hop >= 5) throw new Error("媒体重定向次数过多")
+      currentUrl = new URL(loc, currentUrl).href
+      validateExternalHttpUrl(currentUrl, false)
+      if ((res.status === 301 || res.status === 302 || res.status === 303) && currentMethod !== "HEAD") {
+        currentMethod = "GET"
+      }
+      continue
+    }
+    return res
+  }
+  throw new Error("媒体重定向次数过多")
 }
 
 export class LocalStreamProxy {
@@ -58,11 +199,17 @@ export class LocalStreamProxy {
   private readonly imageCache = new Map<string, { contentType: string; data: Buffer }>()
   private readonly sessions = new Map<string, StreamSession>()
   private starting: Promise<string> | null = null
+  private onLog?: (level: "info" | "warn" | "error", source: string, message: string) => void
 
-  imageUrlFor(rawUrl: string): string {
+  setLogger(logger: (level: "info" | "warn" | "error", source: string, message: string) => void): void {
+    this.onLog = logger
+  }
+
+  imageUrlFor(rawUrl: string, sourceId?: string): string {
     const url = rawUrl.trim()
-    if (!url || !this.origin || !needsDoubanImageProxy(url)) return url
-    return `${this.origin}/img/${this.imageToken}?u=${encodeURIComponent(url)}`
+    if (!url || !this.origin || !needsProxiedImage(url, sourceId)) return url
+    const srcParam = sourceId ? `&s=${encodeURIComponent(sourceId)}` : ""
+    return `${this.origin}/img/${this.imageToken}?u=${encodeURIComponent(url)}${srcParam}`
   }
 
   async ensureStarted(): Promise<string> {
@@ -100,6 +247,10 @@ export class LocalStreamProxy {
       return true
     }
     if (media.referer) return true
+    try {
+      const u = new URL(media.url)
+      if (getCfSession(u.hostname) !== null) return true
+    } catch {}
     return false
   }
 
@@ -136,6 +287,14 @@ export class LocalStreamProxy {
     if (media.credentials?.origin) headers["Origin"] = media.credentials.origin
     if (media.credentials?.cookie) headers["Cookie"] = media.credentials.cookie
     if (media.credentials?.userAgent) headers["User-Agent"] = media.credentials.userAgent
+    try {
+      const host = new URL(media.url).hostname
+      const cf = getCfSession(host)
+      if (cf) {
+        if (!headers["Cookie"]) headers["Cookie"] = cf.cookie
+        if (!headers["User-Agent"]) headers["User-Agent"] = cf.userAgent
+      }
+    } catch {}
 
     const session: StreamSession = {
       token,
@@ -324,14 +483,15 @@ export class LocalStreamProxy {
         }
       }
 
-      const upstream = await fetch(asset.address, {
-        method,
-        headers: upHeaders,
-        handleRedirect: async (nextReq) => {
-          validateExternalHttpUrl(nextReq.url, false)
-          return nextReq
-        },
-      })
+      const doMediaFetch = (hdrs: Record<string, string>) =>
+        fetchSafeWithRedirects(asset.address, method, hdrs, 300)
+
+      let upstream = await doMediaFetch(upHeaders)
+      if (upstream.status === 403 && asset.kind === "media" && upHeaders["Referer"]) {
+        const noRefHeaders = { ...upHeaders }
+        delete noRefHeaders["Referer"]
+        upstream = await doMediaFetch(noRefHeaders)
+      }
 
       if (upstream.url) {
         validateExternalHttpUrl(upstream.url, false)
@@ -344,6 +504,7 @@ export class LocalStreamProxy {
         (new URL(finalUrl).pathname.toLowerCase().endsWith(".m3u8") && !ct.includes("video/mp4"))
 
       if (upstream.status !== 200 && upstream.status !== 206) {
+        this.onLog?.("warn", session.sourceId, `媒体代理上游返回 HTTP ${upstream.status}: ${new URL(finalUrl).hostname}`)
         res.statusCode = upstream.status
         res.end()
         return
@@ -352,6 +513,7 @@ export class LocalStreamProxy {
       if (isPlaylist && method === "GET") {
         const text = (await upstream.text()).replace(/^\ufeff/, "").trim()
         if (!text.startsWith("#EXTM3U")) {
+          this.onLog?.("warn", session.sourceId, `媒体代理未返回有效 M3U8: ${new URL(finalUrl).hostname}`)
           res.statusCode = 502
           res.end("Invalid Playlist")
           return
@@ -374,9 +536,38 @@ export class LocalStreamProxy {
         res.end()
         return
       }
+      const streamBody = upstream.body
+      if (streamBody && typeof streamBody.getReader === "function") {
+        const reader = streamBody.getReader()
+        let clientClosed = false
+        const onClose = () => {
+          clientClosed = true
+          void reader.cancel().catch(() => {})
+        }
+        req.on("close", onClose)
+        res.on("close", onClose)
+        try {
+          while (!clientClosed) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (value && value.byteLength > 0) {
+              const ok = res.write(Buffer.from(value))
+              if (!ok && !clientClosed) {
+                await new Promise<void>((resolve) => res.once("drain", resolve))
+              }
+            }
+          }
+        } finally {
+          req.off("close", onClose)
+          res.off("close", onClose)
+          if (!res.writableEnded) res.end()
+        }
+        return
+      }
       const data = Buffer.from(await upstream.arrayBuffer())
       res.end(data)
     } catch (err) {
+      this.onLog?.("warn", "streamProxy", `代理转发异常: ${err instanceof Error ? err.message : String(err)}`)
       if (!res.headersSent) {
         res.statusCode = 502
         res.end(String(err))
@@ -397,13 +588,16 @@ export class LocalStreamProxy {
       res.end("Forbidden")
       return
     }
-    const targetUrl = new URLSearchParams(queryPart).get("u") || ""
-    if (!targetUrl || !needsDoubanImageProxy(targetUrl)) {
+    const params = new URLSearchParams(queryPart)
+    const targetUrl = params.get("u") || ""
+    const sourceHint = params.get("s") || undefined
+    if (!targetUrl || !needsProxiedImage(targetUrl, sourceHint)) {
       res.statusCode = 400
       res.end("Bad Image URL")
       return
     }
-    validateExternalHttpUrl(targetUrl, false)
+    const parsedTarget = validateExternalHttpUrl(targetUrl, false)
+    const targetHost = parsedTarget.hostname.toLowerCase()
 
     const cached = this.imageCache.get(targetUrl)
     if (cached) {
@@ -417,55 +611,78 @@ export class LocalStreamProxy {
       return
     }
 
-    const upstream = await fetch(targetUrl, {
-      method,
-      headers: {
-        Referer: "https://movie.douban.com/",
-        "User-Agent": MOBILE_UA,
-        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-      },
-      timeout: 12,
-      handleRedirect: async (nextReq) => {
-        validateExternalHttpUrl(nextReq.url, false)
-        return nextReq
-      },
-    })
+    const reqHeaders: Record<string, string> = {
+      "User-Agent": MOBILE_UA,
+      Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    if (isDoubanImageHost(targetHost)) {
+      reqHeaders["Referer"] = "https://movie.douban.com/"
+    } else if (targetHost === "hanime1.me" || targetHost.endsWith(".hanime1.me")) {
+      reqHeaders["Referer"] = "https://hanime1.me/"
+      const cf = getCfSession(targetHost) || getCfSession("hanime1.me")
+      if (cf) {
+        reqHeaders["User-Agent"] = cf.userAgent
+        reqHeaders["Cookie"] = cf.cookie
+      }
+    } else if (isHanimeImageHost(targetHost)) {
+      // hembed.com (CDN77) 不是 Cloudflare 域名，不发送 hanime1.me 的 Cookie
+      reqHeaders["Referer"] = "https://hanime1.me/"
+    } else {
+      const cf = getCfSession(targetHost)
+      if (cf) {
+        reqHeaders["User-Agent"] = cf.userAgent
+        reqHeaders["Cookie"] = cf.cookie
+      }
+    }
+
+    const doImgFetch = (hdrs: Record<string, string>) =>
+      fetchSafeWithRedirects(targetUrl, method, hdrs, 12)
+
+    let upstream = await doImgFetch(reqHeaders)
+    if (upstream.status === 403 && !isDoubanImageHost(targetHost) && reqHeaders["Referer"]) {
+      const noRefHeaders = { ...reqHeaders }
+      delete noRefHeaders["Referer"]
+      upstream = await doImgFetch(noRefHeaders)
+    }
     if (upstream.url) validateExternalHttpUrl(upstream.url, false)
     if (upstream.status !== 200) {
+      this.onLog?.("warn", "coverProxy", `封面请求失败 HTTP ${upstream.status}: ${targetHost}`)
       res.statusCode = upstream.status || 502
       res.end()
       return
     }
-    const ct = (upstream.headers.get("content-type") || "image/jpeg").split(";")[0].trim().toLowerCase()
-    if (!ct.startsWith("image/")) {
-      res.statusCode = 502
-      res.end("Invalid Image Content-Type")
-      return
-    }
+    const rawCt = (upstream.headers.get("content-type") || "").split(";")[0].trim().toLowerCase()
     if (method === "HEAD") {
       res.statusCode = 200
-      res.setHeader("Content-Type", ct)
+      res.setHeader("Content-Type", rawCt.startsWith("image/") ? rawCt : "image/jpeg")
       const cl = upstream.headers.get("content-length")
       if (cl) res.setHeader("Content-Length", cl)
       res.end()
       return
     }
-    const buf = Buffer.from(await upstream.arrayBuffer())
-    if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) {
+    const rawBuf = Buffer.from(await upstream.arrayBuffer())
+    if (rawBuf.length === 0 || rawBuf.length > MAX_IMAGE_BYTES) {
       res.statusCode = 502
       res.end("Image Size Out Of Range")
+      return
+    }
+    const decoded = decodeCoverBuffer(rawBuf, rawCt)
+    if (!decoded) {
+      this.onLog?.("warn", sourceHint || "coverProxy", `封面格式无效或解密失败 (${rawCt || "unknown"}): ${targetHost}`)
+      res.statusCode = 502
+      res.end("Invalid Image Payload")
       return
     }
     if (this.imageCache.size >= MAX_IMAGE_CACHE) {
       const oldest = this.imageCache.keys().next().value
       if (oldest !== undefined) this.imageCache.delete(oldest)
     }
-    this.imageCache.set(targetUrl, { contentType: ct, data: buf })
+    this.imageCache.set(targetUrl, { contentType: decoded.mime, data: decoded.data })
     res.statusCode = 200
-    res.setHeader("Content-Type", ct)
-    res.setHeader("Content-Length", String(buf.length))
+    res.setHeader("Content-Type", decoded.mime)
+    res.setHeader("Content-Length", String(decoded.data.length))
     res.setHeader("Cache-Control", "public, max-age=86400")
-    res.end(buf)
+    res.end(decoded.data)
   }
 }
 

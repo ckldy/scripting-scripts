@@ -86,7 +86,7 @@ export function DetailView({ initialDrama }: { initialDrama: Drama }) {
     })
   }
 
-  const cover = streamProxy.imageUrlFor(coverUrlOf(drama))
+  const cover = streamProxy.imageUrlFor(coverUrlOf(drama), modId)
   const title = displayTitle(drama)
   const blurMode = appStore.settings.coverBlurMode
   const blurred = blurMode === "all" || (blurMode === "adult" && !!modInfo?.manifest.adult)

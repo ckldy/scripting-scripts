@@ -13,7 +13,7 @@ Scripting (iOS) 小脚本合集。每个脚本独立目录、独立打包，互�
 | 音乐大合集 | 1.2.0 | 多源聚合音乐播放器，支持 QQ/网易/酷狗/酷我/咪咕音源。v1.2.0 新增播放页原生流式下载与实时百分比/网速进度查看、资料库「已下载」专属面板与离线 Range 秒播管理、歌曲深度清洗防卡死；设置持久化保存、音源列表切换与默认音源、音源文件信息面板、真实音质识别（母带自动回落无损）、播放页窗口自适应与纯净歌词、多样式进度条与后台保活（作者 vcncv） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E9%9F%B3%E4%B9%90%E5%A4%A7%E5%90%88%E9%9B%86.zip%22%5D) |
 | 寒霜注入工具 2（本地破甲网关） | 1.2.8 | 本地提示词注入与 OpenAI/Anthropic 双协议网关：5190 管理网关 + 5195 原生 TCP 真流式端口，5195 现已支持 OpenAI 流式/非流式、/v1/models 探测与 Anthropic /v1/messages（含 thinking / text / tool_use 三种内容块），客户端把 Base URL 指到 5195 即可避免长任务首字节延迟导致的断流；5190 流式响应带 X-Hanshuang-Buffered-Stream 标记，缓冲计数见 /api/engines | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E5%AF%92%E9%9C%9C%E6%B3%A8%E5%85%A5%E5%B7%A5%E5%85%B7%202.zip%22%5D) |
 | ZakoProxy（AI 代理中转） | 1.4.3 | 基于 ckldy/ZakoProxyCLI 深度移植的自托管 AI API 中转代理。v1.4.3 关键修复：预设 Prompt 策略改为 **system + user 双通道注入** —— 尊重 system 的上游拿到最高优先级，丢弃 system 的 Gemini 逆向类适配层仍能从 user 拿到预设；两条通道各自幂等，消息数不膨胀。同时补齐 `Access-Control-Expose-Headers`（浏览器端终于能读到 `X-Zako-*` 诊断头）并新增 `X-Zako-Injected` / `X-Zako-Score`，审计日志记录 `injected_to` 通道。保留渠道前缀无关匹配、分层多维打分、秒级热重启，带流光毛玻璃双模界面、多账号故障转移熔断与 AES-256 本地加密（作者 vcncv） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2FZakoProxy.zip%22%5D) |
-| 小果影视（GuoApp） | 1.0.1 | 基于 Xanerix/guoapp 安全审计与重构的模块化多站源影视浏览与播放器。内置 Scripting 原生硬解 4K 播放器（VideoToolbox 硬件加速 + 自动回退、多线路并发探活自动回退与手动切线、倍速/画中画/弹幕/横竖屏）、窗口自适应 3:4 整齐封面网格（含豆瓣封面本地防盗链代理）、AST 自动同步转异步兼容 guoapp-modules 在线仓库（SHA-256 校验）与本地 .zip 导入、追剧更新/分日历史、WebDAV 同步（密码存 Keychain）与全链路防 SSRF 加固 | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E5%B0%8F%E6%9E%9C%E5%BD%B1%E8%A7%86.zip%22%5D) |
+| 小果影视（GuoApp） | 1.0.2 | 基于 Xanerix/guoapp 安全审计与重构的模块化多站源影视浏览与播放器。v1.0.2 新增 Cloudflare Turnstile 模态验证与 HTTP/2 手动重定向修复、MP4 实时分块流式代理、AES/XOR 加密封面本地解码（野果等）、站源账号登录与一键游客滑块拼图验证（青空等），并修正相对 URL 解析与 AST 异步转换作用域；保留 Scripting 原生硬解 4K 播放器、自适应 3:4 封面网格、AST 自动同步转异步与全链路防 SSRF 加固 | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E5%B0%8F%E6%9E%9C%E5%BD%B1%E8%A7%86.zip%22%5D) |
 
 ## 📥 安装方法
 
@@ -156,7 +156,7 @@ Scripting (iOS) 小脚本合集。每个脚本独立目录、独立打包，互�
 - **App 直链**：`scripting://import_scripts?urls=https://raw.githubusercontent.com/ckldy/scripting-scripts/main/dist/黃豆短劇.zip`
 
 ### 📺 小果影视 (GuoApp · 模块化多站源与 4K 硬解播放器)
-- **版本**：`1.0.1`（基于 `Xanerix/guoapp` 安全审计后移植）
+- **版本**：`1.0.2`（基于 `Xanerix/guoapp` 安全审计后移植）
 - **特性**：
   - **Scripting 内置 4K 硬件解码播放器**：基于 `VideoPlaybackController` + `VideoPlaybackPlayer`，默认以 `native + hardware`（VideoToolbox）硬解 4K HEVC/H.264，支持不支持硬解流自动平滑回退 `auto`；集成 `SharedAudioSession`、横竖屏切换、0.75x–2.0x 倍速、画中画（PiP）、弹幕加载、自动连播与实时解码参数展示；
   - **窗口自适应 3:4 封面网格**：发现页与搜索页采用 `GridItem.adaptive` 自适应列数与等高 3:4 裁剪卡片，iPhone/iPad/分屏下均保持整齐排列，支持限制级站源封面模糊保护；

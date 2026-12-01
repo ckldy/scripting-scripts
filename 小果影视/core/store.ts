@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer"
 import { fetch } from "scripting"
 import { moduleManager } from "./moduleManager"
+import { streamProxy } from "./streamProxy"
 import {
   type AppSettings,
   type DiagnosticEntry,
@@ -48,6 +49,9 @@ export class AppStore {
   constructor() {
     this.load()
     moduleManager.setLogger((level, source, message) => {
+      this.addDiagnostic(level, source, message)
+    })
+    streamProxy.setLogger((level, source, message) => {
       this.addDiagnostic(level, source, message)
     })
   }

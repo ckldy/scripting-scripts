@@ -23,6 +23,13 @@
 
 ## 更新日志
 
+### v1.0.2
+- **Cloudflare Turnstile 验证与 HTTP/2 重定向修复**：内置原生模态验证页（`CfVerifyView`）自动采集与持久化 `cf_clearance`、UA 并拦截广告干扰脚本；`hostBridge`、`streamProxy` 与 `PlayerView` 统一改为安全手动逐跳重定向跟随，彻底解决 HTTP/2 301/302 跳转导致的「网络连接已中断。」；
+- **大体积 MP4 真流式代理与 403/405 探测回退**：媒体代理改用 `upstream.body.getReader()` 实时流式透传，消除缓冲挂起与跨站 Cookie 泄漏；直链探活在 `HEAD` 被拒时自动回退 `Range: bytes=0-1` 探测；
+- **三合一加密封面本地解码与 AST 精准异步化**：`streamProxy` 移植 AES-128-CBC / XOR-18 / `2019ysapp7527` 加密封面解码（修复野果等加密图源海报加载）；`asyncifier` 仅对真正导出的入口函数异步化，避免误伤内部同名同步辅助函数；
+- **站源账号登录与滑块拼图验证**：新增 `AccountLoginView`（支持一键游客注册登录与账号密码登录 + WebView 指针轨迹滑块拼图验证），在「站源模块」页与播放器 `loginRequired` 错误页均提供「去登录 / 账号登录」入口并支持登录后自动重播（修复青空次元播放）；
+- **相对路径 URL 解析对齐**：`host.parseUrl` 对相对路径与 `//` 协议相对路径对齐 Go `url.Parse` 行为返回 `scheme: ""`。
+
 ### v1.0.1
 - **多线路并发探活自动回退与手动切换**：播放前自动批量探测 `media.variants` 中真正可播的线路并跳过失效 CDN，支持在播放页工具栏「更多 › 线路」或错误页「换下一线路」随时切线；
 - **豆瓣封面防盗链本地代理**：本地回环代理新增受随机 Token 与 SSRF 白名单保护的 `/img` 路由，为 `*.doubanio.com` 封面自动注入 `Referer` 并缓存，解决爱看机器人等源海报刷新不出问题；

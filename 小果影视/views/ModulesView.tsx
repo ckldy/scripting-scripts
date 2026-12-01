@@ -16,6 +16,7 @@ import {
 import { moduleManager } from "../core/moduleManager"
 import { appStore } from "../core/store"
 import type { InstalledModuleInfo, ModuleIndexEntry } from "../core/types"
+import { presentAccountLogin } from "./AccountLoginView"
 
 export function ModulesView() {
   const [tab, setTab] = useState<"installed" | "store" | "manual">("installed")
@@ -216,6 +217,18 @@ export function ModulesView() {
                     appStore.setActiveSource(mod.id)
                   }}
                 />
+                {moduleManager.hasCapability(mod.id, "account") ? (
+                  <Button
+                    title="账号登录"
+                    controlSize="small"
+                    buttonStyle="bordered"
+                    disabled={!mod.enabled || !!mod.error}
+                    action={async () => {
+                      await presentAccountLogin(mod.id, mod.manifest.name)
+                      refreshInstalled()
+                    }}
+                  />
+                ) : null}
                 <Button
                   title="卸载"
                   controlSize="small"

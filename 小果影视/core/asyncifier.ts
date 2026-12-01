@@ -137,6 +137,8 @@ export function transformSyncModuleToAsync(code: string): string {
     set.add(fn)
   }
 
+  const exportedVarNames = new Set<string>()
+
   walkAst(ast, (node, parents) => {
     if (isFunctionNode(node)) {
       funcNodes.add(node)
@@ -144,15 +146,9 @@ export function transformSyncModuleToAsync(code: string): string {
       const parent = parents[parents.length - 1]
       if (node.id?.type === "Identifier") {
         registerName(node.id.name, node)
-        if (EXPORTED_ENTRY_NAMES.has(node.id.name)) {
-          asyncFuncs.add(node)
-        }
       }
       if (parent?.type === "VariableDeclarator" && parent.id?.type === "Identifier") {
         registerName(parent.id.name, node)
-        if (EXPORTED_ENTRY_NAMES.has(parent.id.name)) {
-          asyncFuncs.add(node)
-        }
       }
       if (parent?.type === "AssignmentExpression" && parent.right === node) {
         const chain = memberChain(parent.left)
@@ -172,9 +168,37 @@ export function transformSyncModuleToAsync(code: string): string {
           funcToHostParent.set(node, parent)
           if (parent.key?.type === "Identifier") {
             registerName(parent.key.name, node)
-            if (EXPORTED_ENTRY_NAMES.has(parent.key.name)) {
+            const obj = parents[parents.length - 2]
+            const assign = parents[parents.length - 3]
+            const assignChain =
+              obj?.type === "ObjectExpression" &&
+              assign?.type === "AssignmentExpression" &&
+              assign.right === obj
+                ? memberChain(assign.left)
+                : null
+            if (
+              (assignChain === "module.exports" || assignChain === "exports") &&
+              EXPORTED_ENTRY_NAMES.has(parent.key.name)
+            ) {
               asyncFuncs.add(node)
             }
+          }
+        }
+      }
+    }
+
+    // 处理 module.exports = { categories: fnName, catalogPage } 这类只传标识符的导出
+    if (node.type === "AssignmentExpression" && node.right?.type === "ObjectExpression") {
+      const chain = memberChain(node.left)
+      if (chain === "module.exports" || chain === "exports") {
+        for (const prop of node.right.properties || []) {
+          if (
+            prop?.type === "Property" &&
+            prop.key?.type === "Identifier" &&
+            EXPORTED_ENTRY_NAMES.has(prop.key.name) &&
+            prop.value?.type === "Identifier"
+          ) {
+            exportedVarNames.add(prop.value.name)
           }
         }
       }
@@ -192,6 +216,13 @@ export function transformSyncModuleToAsync(code: string): string {
       }
     }
   })
+
+  for (const name of exportedVarNames) {
+    const fns = nameToFuncs.get(name)
+    if (fns) {
+      for (const fn of fns) asyncFuncs.add(fn)
+    }
+  }
 
   // Build reverse call graph
   for (const [callNode, targetName] of callToTargetName.entries()) {

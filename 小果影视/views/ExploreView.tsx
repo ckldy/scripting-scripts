@@ -221,10 +221,16 @@ export function ExploreView() {
             ) : null}
 
             {errorMsg ? (
-              <VStack alignment="leading" spacing={6} padding={10} background={{ style: "secondarySystemBackground", shape: { type: "rect", cornerRadius: 8 } }}>
+              <VStack alignment="leading" spacing={8} padding={10} background={{ style: "secondarySystemBackground", shape: { type: "rect", cornerRadius: 8 } }}>
                 <Text font={13} foregroundStyle="systemOrange">
                   {errorMsg}
                 </Text>
+                <Button
+                  title="重新加载"
+                  buttonStyle="bordered"
+                  controlSize="small"
+                  action={() => void loadCategoriesAndFirstPage(currentMod.id, true)}
+                />
               </VStack>
             ) : null}
 

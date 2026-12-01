@@ -1,6 +1,9 @@
 import { Image, RoundedRectangle, Spacer, Text, VStack, ZStack, HStack } from "scripting"
+import { appStore } from "../core/store"
 import { streamProxy } from "../core/streamProxy"
 import { coverUrlOf, displayTitle, totalEpisodeCountOf, type Drama } from "../core/types"
+
+const loggedCoverErrors = new Set<string>()
 
 export interface PosterCardProps {
   drama: Drama
@@ -10,7 +13,8 @@ export interface PosterCardProps {
 }
 
 export function PosterCard({ drama, blurred = false, badgeText, rank }: PosterCardProps) {
-  const cover = streamProxy.imageUrlFor(coverUrlOf(drama))
+  const sourceId = drama.source || drama.id.split(":")[0]
+  const cover = streamProxy.imageUrlFor(coverUrlOf(drama), sourceId)
   const title = displayTitle(drama)
   const totalEp = totalEpisodeCountOf(drama)
   const subtext = (badgeText ?? drama.remark ?? drama.badge ?? "").trim() || (totalEp ? `共 ${totalEp} 集` : "\u00A0")
@@ -22,6 +26,12 @@ export function PosterCard({ drama, blurred = false, badgeText, rank }: PosterCa
       aspectRatio={{ contentMode: "fill" }}
       blur={blurred ? 18 : 0}
       frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+      onError={(err) => {
+        if (!loggedCoverErrors.has(cover)) {
+          loggedCoverErrors.add(cover)
+          appStore.addDiagnostic("warn", drama.source || "cover", `封面加载失败: ${err} (${cover.slice(0, 120)})`)
+        }
+      }}
       placeholder={
         <VStack frame={{ maxWidth: "infinity", maxHeight: "infinity" }} background="secondarySystemFill">
           <Image systemName="film" foregroundStyle="tertiaryLabel" />

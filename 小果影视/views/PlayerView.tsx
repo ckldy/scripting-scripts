@@ -24,6 +24,7 @@ import { validateExternalHttpUrl } from "../core/security"
 import { appStore } from "../core/store"
 import { streamProxy } from "../core/streamProxy"
 import { displayTitle, episodeNumberOf, type Chapter, type Drama, type MediaResult, type PlayerDecodeMode } from "../core/types"
+import { AccountLoginView } from "./AccountLoginView"
 
 export interface PlayerViewProps {
   drama: Drama
@@ -88,6 +89,37 @@ function variantLabel(item: MediaResult, idx: number): string {
   return `线路 ${idx + 1}${q}${host ? ` (${host})` : ""}`
 }
 
+async function probeFetchWithRedirects(
+  rawUrl: string,
+  method: string,
+  headers: Record<string, string>,
+  timeoutSec: number
+): Promise<Awaited<ReturnType<typeof fetch>>> {
+  let currentUrl = rawUrl
+  let currentMethod = method
+  for (let hop = 0; hop <= 5; hop++) {
+    validateExternalHttpUrl(currentUrl, false)
+    const res = await fetch(currentUrl, {
+      method: currentMethod,
+      headers,
+      timeout: timeoutSec,
+      handleRedirect: async () => null,
+    })
+    const loc = res.headers.get("location")
+    if (res.status >= 300 && res.status < 400 && loc) {
+      if (hop >= 5) throw new Error("探活重定向次数过多")
+      currentUrl = new URL(loc, currentUrl).href
+      validateExternalHttpUrl(currentUrl, false)
+      if ((res.status === 301 || res.status === 302 || res.status === 303) && currentMethod !== "HEAD") {
+        currentMethod = "GET"
+      }
+      continue
+    }
+    return res
+  }
+  throw new Error("探活重定向次数过多")
+}
+
 async function probeMediaCandidate(
   candidate: MediaResult,
   authProvider?: (address: string, referer: string) => Promise<{ header: string; value: string } | null>
@@ -107,15 +139,7 @@ async function probeMediaCandidate(
     }
     const isHls = new URL(candidate.url).pathname.toLowerCase().includes(".m3u8")
     if (isHls) {
-      const resp = await fetch(candidate.url, {
-        method: "GET",
-        headers,
-        timeout: 5,
-        handleRedirect: async (nextReq) => {
-          validateExternalHttpUrl(nextReq.url, false)
-          return nextReq
-        },
-      })
+      const resp = await probeFetchWithRedirects(candidate.url, "GET", headers, 5)
       if (resp.status !== 200) return null
       const text = (await resp.text()).replace(/^\ufeff/, "").trim()
       if (!text.startsWith("#EXTM3U")) return null
@@ -123,16 +147,14 @@ async function probeMediaCandidate(
       validateExternalHttpUrl(finalUrl, false)
       return { ...candidate, url: finalUrl, playlist: text }
     }
-    const resp = await fetch(candidate.url, {
-      method: "HEAD",
-      headers,
-      timeout: 5,
-      handleRedirect: async (nextReq) => {
-        validateExternalHttpUrl(nextReq.url, false)
-        return nextReq
-      },
-    })
-    return resp.status === 200 || resp.status === 206 ? candidate : null
+    const resp = await probeFetchWithRedirects(candidate.url, "HEAD", headers, 5)
+    if (resp.status === 200 || resp.status === 206) return candidate
+    // 部分直链 MP4 CDN（如 CDN77）可能拒绝对 HEAD 放行或要求 Range GET
+    if (resp.status === 403 || resp.status === 405) {
+      const rangeResp = await probeFetchWithRedirects(candidate.url, "GET", { ...headers, Range: "bytes=0-1" }, 5)
+      return rangeResp.status === 200 || rangeResp.status === 206 ? candidate : null
+    }
+    return null
   } catch {
     return null
   }
@@ -150,6 +172,8 @@ export function PlayerView({
   )
   const [loading, setLoading] = useState(true)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [loginRequired, setLoginRequired] = useState(false)
+  const [showLoginSheet, setShowLoginSheet] = useState(false)
   const [rate, setRate] = useState(appStore.settings.defaultPlaybackRate || 1.0)
   const [danmakuOn, setDanmakuOn] = useState(appStore.settings.danmakuEnabled)
   const [decodeMode, setDecodeMode] = useState<PlayerDecodeMode>(
@@ -303,6 +327,7 @@ export function PlayerView({
       }
       setLoading(true)
       setErrorMsg(null)
+      setLoginRequired(false)
       setMediaSummary("")
       streamProxy.releaseSession(proxyTokenRef.current)
       proxyTokenRef.current = null
@@ -432,6 +457,11 @@ export function PlayerView({
       } catch (err) {
         if (!cancelled) {
           const msg = err instanceof Error ? err.message : String(err)
+          const needLogin =
+            Boolean((err as { loginRequired?: boolean } | null)?.loginRequired) ||
+            msg.includes("需要登录") ||
+            msg.includes("登录已失效")
+          setLoginRequired(needLogin)
           setErrorMsg(msg)
           appStore.addDiagnostic("error", sourceId, `解析播放失败: ${msg}`)
         }
@@ -575,16 +605,43 @@ export function PlayerView({
           ),
         }}
       >
-        <VStack frame={{ height: 260 }} background="black">
-          {errorMsg ? (
-            <VStack spacing={12} padding={20}>
-              <Text foregroundStyle="white" font={14} multilineTextAlignment="center">
-                {errorMsg}
-              </Text>
-              <HStack spacing={12}>
+      <VStack
+        frame={{ height: 260 }}
+        background="black"
+        sheet={{
+          isPresented: showLoginSheet,
+          onChanged: setShowLoginSheet,
+          content: (
+            <AccountLoginView
+              sourceId={sourceId}
+              sourceName={moduleManager.getModule(sourceId)?.manifest.name || sourceId}
+              onResult={(ok) => {
+                setShowLoginSheet(false)
+                if (ok) {
+                  resolvedCacheRef.current = null
+                  setReloadNonce((n) => n + 1)
+                }
+              }}
+            />
+          ),
+        }}
+      >
+        {errorMsg ? (
+          <VStack spacing={12} padding={20}>
+            <Text foregroundStyle="white" font={14} multilineTextAlignment="center">
+              {errorMsg}
+            </Text>
+            <HStack spacing={12}>
+              {loginRequired && moduleManager.hasCapability(sourceId, "account") ? (
+                <Button
+                  title="去登录"
+                  buttonStyle="borderedProminent"
+                  action={() => setShowLoginSheet(true)}
+                />
+              ) : null}
                 <Button
                   title="重试"
-                  buttonStyle="borderedProminent"
+                  buttonStyle={loginRequired ? "bordered" : "borderedProminent"}
                   action={() => setReloadNonce((n) => n + 1)}
                 />
                 {variants.length > 1 ? (

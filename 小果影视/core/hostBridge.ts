@@ -2,6 +2,7 @@ import * as crypto from "node:crypto"
 import * as zlib from "node:zlib"
 import { Buffer } from "node:buffer"
 import { AbortController, Headers, type RequestInit, fetch } from "scripting"
+import { clearCfSession, getCfSession, isCloudflareChallenge, solveCloudflareChallenge } from "./cfSession"
 import { ecdhP256, ecdhP256KeyPair } from "./p256"
 import { assertModuleAllowedUrl, sanitizeFolderName, validateExternalHttpUrl } from "./security"
 import type { MediaResult, ModuleManifest } from "./types"
@@ -208,22 +209,68 @@ function parseHtmlTree(html: string): HtmlNode {
 }
 
 function parseModuleUrl(raw: string) {
-  let u: URL
+  const input = String(raw ?? "")
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)
+  if (hasScheme) {
+    let u: URL
+    try {
+      u = new URL(input)
+    } catch {
+      throw new Error("地址无效")
+    }
+    return {
+      scheme: u.protocol.replace(/:$/, ""),
+      host: u.host,
+      hostname: u.hostname,
+      port: u.port,
+      path: u.pathname,
+      query: u.search.startsWith("?") ? u.search.slice(1) : "",
+      fragment: u.hash.startsWith("#") ? u.hash.slice(1) : "",
+      userInfo: !!(u.username || u.password),
+      href: u.href,
+    }
+  }
+  if (input.startsWith("//")) {
+    let u: URL
+    try {
+      u = new URL(`http:${input}`)
+    } catch {
+      throw new Error("地址无效")
+    }
+    return {
+      scheme: "",
+      host: u.host,
+      hostname: u.hostname,
+      port: u.port,
+      path: u.pathname,
+      query: u.search.startsWith("?") ? u.search.slice(1) : "",
+      fragment: u.hash.startsWith("#") ? u.hash.slice(1) : "",
+      userInfo: !!(u.username || u.password),
+      href: `//${u.host}${u.pathname}${u.search}${u.hash}`,
+    }
+  }
+  // 相对路径（如 /video1/.../index.m3u8?sign=...）：与 Go url.Parse 对齐，保留 scheme=""
   try {
-    u = new URL(raw)
+    new URL(input, "http://rel.invalid/")
   } catch {
     throw new Error("地址无效")
   }
+  const hashIdx = input.indexOf("#")
+  const beforeHash = hashIdx >= 0 ? input.slice(0, hashIdx) : input
+  const fragment = hashIdx >= 0 ? input.slice(hashIdx + 1) : ""
+  const qIdx = beforeHash.indexOf("?")
+  const path = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash
+  const query = qIdx >= 0 ? beforeHash.slice(qIdx + 1) : ""
   return {
-    scheme: u.protocol.replace(/:$/, ""),
-    host: u.host,
-    hostname: u.hostname,
-    port: u.port,
-    path: u.pathname,
-    query: u.search.startsWith("?") ? u.search.slice(1) : "",
-    fragment: u.hash.startsWith("#") ? u.hash.slice(1) : "",
-    userInfo: !!(u.username || u.password),
-    href: u.href,
+    scheme: "",
+    host: "",
+    hostname: "",
+    port: "",
+    path,
+    query,
+    fragment,
+    userInfo: false,
+    href: input,
   }
 }
 
@@ -309,6 +356,7 @@ export class ModuleHostRuntime {
       limit?: number
       followRedirects?: boolean
       requireModuleAllowlist?: boolean
+      _cfRetried?: boolean
     }
   ): Promise<{ status: number; headers: Record<string, string[]>; body: Uint8Array; finalUrl: string; oversized: boolean }> {
     const limit = Math.min(Math.max(init.limit || DEFAULT_FETCH_LIMIT, 1024), MAX_FETCH_LIMIT)
@@ -321,54 +369,109 @@ export class ModuleHostRuntime {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     let redirectHops = 0
+    let needCfSolve = false
     try {
       const headers: Record<string, string> = {
         "User-Agent": DEFAULT_UA,
         ...(init.headers || {}),
       }
-      const method = (init.method || (init.body != null ? "POST" : "GET")).toUpperCase()
-      const fetchInit: RequestInit = {
-        method,
-        headers,
-        timeout: Math.ceil(timeoutMs / 1000),
-        signal: controller.signal,
-        handleRedirect: async (nextReq) => {
-          redirectHops += 1
+      const cf = getCfSession(parsed.hostname)
+      if (cf) {
+        for (const k of Object.keys(headers)) {
+          if (k.toLowerCase() === "user-agent") delete headers[k]
+        }
+        headers["User-Agent"] = cf.userAgent
+        const existingCookieKey = Object.keys(headers).find((k) => k.toLowerCase() === "cookie")
+        const existingCookie = existingCookieKey ? headers[existingCookieKey] : ""
+        if (existingCookieKey && existingCookieKey !== "Cookie") delete headers[existingCookieKey]
+        headers["Cookie"] = existingCookie ? `${existingCookie}; ${cf.cookie}` : cf.cookie
+      }
+      let currentUrl = parsed.href
+      let currentMethod = (init.method || (init.body != null ? "POST" : "GET")).toUpperCase()
+      let currentBody: string | Buffer | undefined =
+        init.body != null && currentMethod !== "GET" && currentMethod !== "HEAD"
+          ? typeof init.body === "string"
+            ? init.body
+            : Buffer.from(init.body)
+          : undefined
+
+      let res: Awaited<ReturnType<typeof fetch>>
+      for (;;) {
+        const fetchInit: RequestInit = {
+          method: currentMethod,
+          headers,
+          timeout: Math.ceil(timeoutMs / 1000),
+          signal: controller.signal,
+          // Scripting 原生 handleRedirect 返回 nextReq 在 HTTP/2 301/302 跳转时会触发「网络连接已中断。」；
+          // 改为返回 null 拦截自动跳转，手动逐跳校验 allowlist/SSRF 后再请求。
+          handleRedirect: async () => null,
+        }
+        if (currentBody !== undefined) {
+          fetchInit.body = currentBody
+        }
+        res = await fetch(currentUrl, fetchInit)
+        const loc = res.headers.get("location")
+        if (res.status >= 300 && res.status < 400 && loc) {
           if (!init.followRedirects) {
             throw new Error(`${this.manifest.name} 接口重定向异常`)
           }
+          redirectHops += 1
           if (redirectHops > 5) {
             throw new Error(`${this.manifest.name} 重定向次数过多`)
           }
-          // Every redirect hop must pass SSRF & allowlist validation
-          if (init.requireModuleAllowlist !== false) {
-            assertModuleAllowedUrl(nextReq.url, this.manifest.hosts)
-          } else {
-            validateExternalHttpUrl(nextReq.url, false)
+          let nextUrl: string
+          try {
+            nextUrl = new URL(loc, currentUrl).href
+          } catch {
+            throw new Error(`${this.manifest.name} 重定向地址无效`)
           }
-          return nextReq
-        },
+          if (init.requireModuleAllowlist !== false) {
+            assertModuleAllowedUrl(nextUrl, this.manifest.hosts)
+          } else {
+            validateExternalHttpUrl(nextUrl, false)
+          }
+          if (res.status === 301 || res.status === 302 || res.status === 303) {
+            if (currentMethod !== "GET" && currentMethod !== "HEAD") {
+              currentMethod = "GET"
+              currentBody = undefined
+            }
+          }
+          currentUrl = nextUrl
+          continue
+        }
+        break
       }
-      if (init.body != null && method !== "GET" && method !== "HEAD") {
-        fetchInit.body = typeof init.body === "string" ? init.body : Buffer.from(init.body)
-      }
-      const res = await fetch(parsed.href, fetchInit)
       const status = res.status
       const buf = new Uint8Array(await res.arrayBuffer())
-      const finalUrl = res.url || parsed.href
-      if (status >= 200 && status < 300) {
-        this.preferredSiteUrl = `${parsed.protocol}//${parsed.host}`
-      }
-      return {
-        status,
-        headers: headersToRecord(res.headers),
-        body: buf.length > limit ? buf.subarray(0, limit) : buf,
-        finalUrl,
-        oversized: buf.length > limit,
+      const finalUrl = res.url || currentUrl
+      const preview = status >= 400 ? Buffer.from(buf.subarray(0, 8192)).toString("utf8") : ""
+      if (!init._cfRetried && isCloudflareChallenge(status, res.headers, preview)) {
+        clearCfSession(parsed.hostname)
+        needCfSolve = true
+      } else {
+        if (status >= 200 && status < 300) {
+          this.preferredSiteUrl = `${parsed.protocol}//${parsed.host}`
+        }
+        return {
+          status,
+          headers: headersToRecord(res.headers),
+          body: buf.length > limit ? buf.subarray(0, limit) : buf,
+          finalUrl,
+          oversized: buf.length > limit,
+        }
       }
     } finally {
       clearTimeout(timer)
     }
+
+    if (needCfSolve) {
+      const solved = await solveCloudflareChallenge(parsed.href, this.manifest.name)
+      if (solved) {
+        return await this.safeFetchHop(rawUrl, { ...init, _cfRetried: true })
+      }
+      throw new Error(`${this.manifest.name} 需要完成安全验证后才能访问，请重试并在验证页通过人机校验`)
+    }
+    throw new Error(`${this.manifest.name} 请求失败`)
   }
 
   createHostObject() {

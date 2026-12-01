@@ -635,6 +635,10 @@ export class ModuleManager {
     return await this.invoke<MediaResult>(id, "resolveMedia", task)
   }
 
+  async accountCommand<T = any>(id: string, command: string, input?: unknown): Promise<T> {
+    return await this.invoke<T>(id, "account", command, input)
+  }
+
   async danmaku(
     id: string,
     drama: Drama,

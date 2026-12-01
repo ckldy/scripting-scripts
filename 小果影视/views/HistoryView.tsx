@@ -121,7 +121,7 @@ export function HistoryView() {
               {rows.map((entry) => {
                 const sid = entry.drama.source || entry.drama.id.split(":")[0]
                 const mod = moduleManager.getModule(sid)
-                const cover = streamProxy.imageUrlFor(coverUrlOf(entry.drama))
+                const cover = streamProxy.imageUrlFor(coverUrlOf(entry.drama), sid)
                 const blurred = blurMode === "all" || (blurMode === "adult" && !!mod?.manifest.adult)
                 return (
                   <NavigationLink
