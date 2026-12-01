@@ -10,7 +10,7 @@ Scripting (iOS) 小脚本合集。每个脚本独立目录、独立打包，互�
 | 台风路径 | 2.3.1 | 实时台风路径、多机构预报与气象图层；主程序刷新后会同步重载用户小组件，大号组件地图缓存批处理仅重载一次 | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F台风路径.zip%22%5D) |
 | 黃豆短劇 | 1.2.0 | 浏览、搜索与收藏黃豆短劇内容，支持播放历史、剧集播放、上下滑切集与进度条 | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F黃豆短劇.zip%22%5D) |
 | NetRadio（网络收音机） | 1.0.1 | 全球 1000+ 公开网络电台（按 36 个国家/地区归类），黑胶唱机舞台、电平示波器、主题调色板与 iOS 原生后台/锁屏播控（基于 net-redio 移植，作者 vcncv） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2FNetRadio.zip%22%5D) |
-| 音乐大合集 | 1.2.0 | 多源聚合音乐播放器，支持 QQ/网易/酷狗/酷我/咪咕音源。v1.2.0 新增播放页原生流式下载与实时百分比/网速进度查看、资料库「已下载」专属面板与离线 Range 秒播管理、歌曲深度清洗防卡死；设置持久化保存、音源列表切换与默认音源、音源文件信息面板、真实音质识别（母带自动回落无损）、播放页窗口自适应与纯净歌词、多样式进度条与后台保活（作者 vcncv） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E9%9F%B3%E4%B9%90%E5%A4%A7%E5%90%88%E9%9B%86.zip%22%5D) |
+| 音乐大合集 | 1.2.3 | 多源聚合音乐播放器，支持 QQ/网易/酷狗/酷我/咪咕音源。v1.2.3 修复 QQ 曲库/歌单搜索接口失效、打通原生 `/downloads/` 与 IndexedDB 离线优先播放及磁盘核验、接入 `SharedAudioSession` 与 `Script.enableMinimize(true)` 真后台保活、消除大脚本 400KB 截断与配额爆仓，新增播放队列单曲移除/清空与最近播放清空管理（作者 vcncv） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E9%9F%B3%E4%B9%90%E5%A4%A7%E5%90%88%E9%9B%86.zip%22%5D) |
 | 寒霜注入工具 2（本地破甲网关） | 1.2.8 | 本地提示词注入与 OpenAI/Anthropic 双协议网关：5190 管理网关 + 5195 原生 TCP 真流式端口，5195 现已支持 OpenAI 流式/非流式、/v1/models 探测与 Anthropic /v1/messages（含 thinking / text / tool_use 三种内容块），客户端把 Base URL 指到 5195 即可避免长任务首字节延迟导致的断流；5190 流式响应带 X-Hanshuang-Buffered-Stream 标记，缓冲计数见 /api/engines | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E5%AF%92%E9%9C%9C%E6%B3%A8%E5%85%A5%E5%B7%A5%E5%85%B7%202.zip%22%5D) |
 | ZakoProxy（AI 代理中转） | 1.4.3 | 基于 ckldy/ZakoProxyCLI 深度移植的自托管 AI API 中转代理。v1.4.3 关键修复：预设 Prompt 策略改为 **system + user 双通道注入** —— 尊重 system 的上游拿到最高优先级，丢弃 system 的 Gemini 逆向类适配层仍能从 user 拿到预设；两条通道各自幂等，消息数不膨胀。同时补齐 `Access-Control-Expose-Headers`（浏览器端终于能读到 `X-Zako-*` 诊断头）并新增 `X-Zako-Injected` / `X-Zako-Score`，审计日志记录 `injected_to` 通道。保留渠道前缀无关匹配、分层多维打分、秒级热重启，带流光毛玻璃双模界面、多账号故障转移熔断与 AES-256 本地加密（作者 vcncv） | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2FZakoProxy.zip%22%5D) |
 | 小果影视（GuoApp） | 1.0.3 | 基于 Xanerix/guoapp 安全审计与重构的模块化多站源影视浏览与播放器。v1.0.3 修复播放器切集后退出进度写错集的闭包缺陷与重试缓存问题、补齐发现/详情/搜索异步竞态保护、实现模块启停实时同步与 WebDAV 自动防抖上传，并加固跨域 CF 重定向与 HTML 实体/脚本解析；同时包含 v1.0.2 的 CF Turnstile 验证、MP4 流式代理、AES/XOR 加密封面解码与青空滑块账号登录 | [安装](https://www.scripting.fun/import_scripts/?urls=%5B%22https%3A%2F%2Fraw.githubusercontent.com%2Fckldy%2Fscripting-scripts%2Fmain%2Fdist%2F%E5%B0%8F%E6%9E%9C%E5%BD%B1%E8%A7%86.zip%22%5D) |
@@ -114,7 +114,7 @@ Scripting (iOS) 小脚本合集。每个脚本独立目录、独立打包，互�
 - **App 直链**：`scripting://import_scripts?urls=https://raw.githubusercontent.com/ckldy/scripting-scripts/main/dist/LocalDNS.zip`
 
 ### 🎵 音乐大合集 (Music Collection)
-- **版本**：`1.1.0` ｜ **作者**：`vcncv`
+- **版本**：`1.2.3` ｜ **作者**：`vcncv`
 - **特性**：
   - **设置持久化**：设置改为本地文件存储并新增「保存设置 / 恢复默认」，固定本地端口，重启不再丢失主题 / 音质 / 音源 / 收藏等配置；
   - **音源选择与默认音源**：播放页「切源 → 音源」弹出音源列表可视化切换（显示平台、使用中标记、禁用置灰），设置可指定默认音源，拿不到目标音质自动换源；

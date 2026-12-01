@@ -1,6 +1,6 @@
 # 音乐大合集 - Scripting 音乐播放器
 
-> **作者 / 维护**：[vcncv](https://github.com/ckldy) ｜ **版本**：v1.2.2 ｜ **运行环境**：iOS Scripting App
+> **作者 / 维护**：[vcncv](https://github.com/ckldy) ｜ **版本**：v1.2.3 ｜ **运行环境**：iOS Scripting App
 
 一款专为 iOS Scripting 环境打造的高品质、多源聚合随身音乐播放器。结合本地静态服务与原生桥接，具备多音源曲库聚合搜索、无损音质自动降级、经典与沉浸双重播放舞台、窗口模式全自适应、纯净无下划线歌词滚动与后台保活播放等丰富特性。
 
@@ -48,7 +48,7 @@
 - **智能降级机制**：某源无特定高码率或流媒体加载失败时，自动平滑回退至下一档可用音质，确保连续播放不中断。
 
 ### 6. 原生后台保活与系统媒体联动
-- 结合 `Script.enableMinimize()` 与 iOS 原生音频会话，后台运行及锁屏时持续流畅播放不杀进程。
+- 结合 `Script.enableMinimize(true)` 与 `SharedAudioSession`（`playback` 长音频会话），支持下滑最小化挂起，锁屏或切后台时持续流畅播放（注：iPad 多窗口模式下系统自动忽略最小化特性）。
 - 完整对接系统 `MediaSession`，灵动岛、锁屏控制中心、蓝牙耳机线控均能精准同步歌名、歌手、封面与播放状态。
 
 ---
@@ -70,6 +70,13 @@
 ---
 
 ## 🔄 更新日志
+
+### v1.2.3
+- **QQ 主站搜索与歌单搜索恢复**：`u.y.qq.com/cgi-bin/musicu.fcg` GET 无登录态已返回 `code:2001` 空列表，搜索切换为 `client_search_cp`（`new_json=1`）优先＋`musicu.fcg` POST／原生桥多路兜底；QQ 歌单搜索同步改为 `musicu.fcg` POST 优先；
+- **离线优先播放修复**：补齐缺失的 `getLocalPlayUrl()`，打通原生 `/downloads/` 与 IndexedDB 离线优先播放及真实下载音质展示；启动时双向校对下载记录与物理文件，剔除已失效的幽灵记录；
+- **真正后台播放与保活**：在 `index.tsx` 接入 `SharedAudioSession`（`playback` / `longFormAudio`）和 `Script.enableMinimize(true)`（`onResume` 自动续活音频会话），修正 `README` 与实现脱节问题；
+- **设置页与音源导入重整**：修复 `#page-set`/`#lxStatus` 悬空选择器误抹掉「母带说明」的 Bug，改用专属 `#srcAddHint`；移除 `400KB` 暴力截断和 `localStorage` 双份爆仓，大脚本统一迁入 IndexedDB `"scripts"` 存储；在线拉取优先直连＋原生 HTTP 桥 `__aqHttpPush`，并给「在线导入」按钮追加滑动防误触；
+- **播放队列与资料库增强**：播放列表弹窗新增单曲「✕」移除与顶部「清空」按钮；资料库「最近播放」新增「清空记录」；修复下载进度弹窗与音源平台标签 HTML 转义、补齐 `<audio>` 错误恢复与搜索清除即时响应、同步页面与脚本版本至 `v1.2.3`。
 
 ### v1.2.2
 - 音源库新增 `cdyUuu/lx-music-xinghai-source`（星海音乐源 v3.2.12），现共 21 个源；

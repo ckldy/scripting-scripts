@@ -351,6 +351,28 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     });
     if (_srcDirty) saveJSON("aq_sources", S.sources);
   } catch (eClr) {}
+  // 延迟将历史写入 localStorage 的大脚本迁入 IndexedDB，释放配额
+  setTimeout(function () {
+    try {
+      if (typeof idbPutScript !== "function") return;
+      (S.sources || []).forEach(function (s) {
+        if (!s || !s.id) return;
+        var raw = s.script || s.lxScript || "";
+        if (raw && raw.length > 65536) {
+          if (typeof _lxScriptTextCache === "object" && _lxScriptTextCache) {
+            _lxScriptTextCache["idb:" + s.id] = raw;
+          }
+          idbPutScript(s.id, raw).then(function (ok) {
+            if (!ok) return;
+            delete s.script;
+            delete s.lxScript;
+            s.scriptInIdb = true;
+            saveJSON("aq_sources", S.sources);
+          });
+        }
+      });
+    } catch (eMigIdb) {}
+  }, 1500);
 
   var audio = document.getElementById("audio");
   var $ = function (s, r) { return (r || document).querySelector(s); };
@@ -988,22 +1010,60 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     return jsonp(url, 10);
   }
 
-  /* ========== QQ 搜索（musicu.fcg JSONP 优先；原生桥兜底） ========== */
+  /* ========== QQ 搜索（client_search_cp 优先 + POST musicu/JSONP/原生桥多路兜底） ========== */
   async function searchQQ(kw, page) {
     if (!kw) return [];
     page = page || 1;
     var list = [];
 
-    // 1) musicu.fcg JSONP（client_search_cp 已失效，不再尝试）
+    // 1) client_search_cp（当前最稳定无登录限制：原生环境走 adapterRequest，网页走 JSONP）
     try {
-      var data = await musicuSearch(kw, page, 0);
-      var raw = (data && data.req_1 && data.req_1.data && data.req_1.data.body && data.req_1.data.body.song && data.req_1.data.body.song.list) || [];
-      list = raw.map(normSong).filter(Boolean);
-    } catch (e) {
-      console.warn("musicu search fail", e);
+      if (typeof hasNativeHttpBridge === "function" && hasNativeHttpBridge()) {
+        var cpUrl = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=" + page + "&n=30&w=" + encodeURIComponent(kw) + "&format=json&cr=1&new_json=1";
+        var txt = await adapterRequest(cpUrl, { headers: { Referer: "https://y.qq.com/" }, timeout: 8 });
+        var d0 = parseSearchBody(txt);
+        var raw0 = (d0 && d0.data && d0.data.song && d0.data.song.list) || [];
+        list = raw0.map(normSong).filter(Boolean);
+      } else {
+        var cpJsonp = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=" + page + "&n=30&w=" + encodeURIComponent(kw) + "&format=jsonp&cr=1&new_json=1";
+        var d1 = await jsonp(cpJsonp, 8);
+        var raw1 = (d1 && d1.data && d1.data.song && d1.data.song.list) || [];
+        list = raw1.map(normSong).filter(Boolean);
+      }
+    } catch (e0) {
+      console.warn("client_search_cp fail", e0);
     }
 
-    // 2) 原生桥（Scripting WebView 注入的 __nativeSearchQQ）
+    // 2) musicu.fcg（POST 优先，网页回落 JSONP）
+    if (!list.length) {
+      try {
+        var data = null;
+        if (typeof hasNativeHttpBridge === "function" && hasNativeHttpBridge()) {
+          var payload = {
+            comm: { ct: 19, cv: 1859, uin: 0, format: "json", platform: "yqq.json", needNewCode: 0 },
+            req_1: {
+              method: "DoSearchForQQMusicDesktop",
+              module: "music.search.SearchCgiService",
+              param: { query: kw, num_per_page: 30, page_num: page, search_type: 0 },
+            },
+          };
+          var txt2 = await adapterRequest("https://u.y.qq.com/cgi-bin/musicu.fcg", {
+            method: "POST",
+            headers: { Referer: "https://y.qq.com/", "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            timeout: 10,
+          });
+          data = parseSearchBody(txt2);
+        }
+        if (!data) data = await musicuSearch(kw, page, 0);
+        var raw = (data && data.req_1 && data.req_1.data && data.req_1.data.body && data.req_1.data.body.song && data.req_1.data.body.song.list) || [];
+        list = raw.map(normSong).filter(Boolean);
+      } catch (e) {
+        console.warn("musicu search fail", e);
+      }
+    }
+
+    // 3) 原生桥兜底（Scripting WebView 注入的 __nativeSearchQQ）
     if (!list.length && typeof window.__nativeSearchQQ === "function") {
       try {
         list = await window.__nativeSearchQQ(kw, page);
@@ -2809,6 +2869,24 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     }
     async function musicuJsonpSearch(searchType) {
       try {
+        if (typeof hasNativeHttpBridge === "function" && hasNativeHttpBridge()) {
+          var payload = {
+            comm: { ct: 19, cv: 1859, uin: 0, format: "json", platform: "yqq.json", needNewCode: 0 },
+            req_1: {
+              method: "DoSearchForQQMusicDesktop",
+              module: "music.search.SearchCgiService",
+              param: { query: kw, num_per_page: 30, page_num: 1, search_type: searchType },
+            },
+          };
+          var txt = await adapterRequest("https://u.y.qq.com/cgi-bin/musicu.fcg", {
+            method: "POST",
+            headers: { Referer: "https://y.qq.com/", "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            timeout: 8,
+          });
+          var dPost = parseSearchBody(txt);
+          if (dPost) { harvest(dPost); return; }
+        }
         var d = await musicuSearch(kw, 1, searchType);
         harvest(d);
       } catch (e) {}
@@ -5632,12 +5710,22 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     return pack;
   }
 
-  /* 音源库脚本按需拉取：只在内存缓存，不写 localStorage（fish 等 >400KB） */
+  /* 音源库脚本按需拉取：只在内存 / IndexedDB 缓存，不写 localStorage（fish 等 >400KB） */
   var _lxScriptTextCache = Object.create(null);
   async function getLxScriptText(src) {
     if (!src) return "";
     if (src.script) return src.script;
     if (src.lxScript) return src.lxScript;
+    if (src.id && _lxScriptTextCache["idb:" + src.id]) return _lxScriptTextCache["idb:" + src.id];
+    if (src.scriptInIdb && src.id && typeof idbGetScript === "function") {
+      try {
+        var idbTxt = await idbGetScript(src.id);
+        if (idbTxt && idbTxt.length >= 30) {
+          _lxScriptTextCache["idb:" + src.id] = idbTxt;
+          return idbTxt;
+        }
+      } catch (eIdb) {}
+    }
     var u = String(src.jsUrl || "").trim();
     if (!u) return "";
     if (_lxScriptTextCache[u]) return _lxScriptTextCache[u];
@@ -5947,9 +6035,9 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
     }
 
     // 第三方 LX 脚本源：走轻量运行时（长青已在上方短路）
-    if (src && (src.script || src.lxScript || src.jsUrl || (src.type === "js" && src._script))) {
+    if (src && (src.script || src.lxScript || src.scriptInIdb || src.jsUrl || (src.type === "js" && src._script))) {
       try {
-        var sc = src.script || src.lxScript || src._script || (src.jsUrl ? await getLxScriptText(src) : "");
+        var sc = src.script || src.lxScript || src._script || await getLxScriptText(src);
         var lxUrl = await runLxPluginMusicUrl(sc, song, forceQ);
         if (lxUrl) {
           // 兜底：脚本若仍返回 http 中转站，强制升 HTTPS
@@ -6550,25 +6638,34 @@ try{var t=localStorage.getItem("aq_theme")||"light";function _aqIsNight(){var h=
       }
     }
 
-    // 0) 本地下载库（IndexedDB）优先离线播放
+    // 0) 本地下载库（Native /downloads/ + IndexedDB）优先离线播放
+    var _playingLocal = false;
+    var _localDlItem = null;
     if (!preferUrl) {
       try {
         var localUrl = await getLocalPlayUrl(song);
         if (localUrl) {
           preferUrl = localUrl;
+          _playingLocal = true;
+          try {
+            var kLoc = keyOf(song);
+            _localDlItem = (S.dl || []).find(function (x) { return x && keyOf(x) === kLoc; }) || null;
+          } catch (eLocIt) {}
           try { toast("正在播放本地文件"); } catch (eT0) {}
         }
       } catch (eLoc) {}
     }
 
-    // 优先用预取好的下一首地址 / 本地 blob（手动切歌秒切）
-    if (preferUrl && (/^https?:\/\//i.test(String(preferUrl)) || /^blob:/i.test(String(preferUrl)))) {
-      S.playQ = inferQ(preferUrl) || wantQ;
+    // 优先用预取好的下一首地址 / 本地文件（/downloads/... 或 blob:）
+    var _pUrlStr = String(preferUrl || "");
+    if (_pUrlStr && (/^https?:\/\//i.test(_pUrlStr) || /^blob:/i.test(_pUrlStr) || _pUrlStr.indexOf("/downloads/") === 0)) {
+      var _locQ = (_localDlItem && _localDlItem.quality && _localDlItem.quality !== "standard") ? _localDlItem.quality : "";
+      S.playQ = _locQ || inferQ(preferUrl) || wantQ;
       usedQ = S.playQ;
       setPlayQDisplay(usedQ);
       if (await tryPlayUrl(preferUrl, wantQ)) {
         played = true;
-        usedQ = detectQualityFromUrl(preferUrl) || usedQ;
+        usedQ = _locQ || detectQualityFromUrl(preferUrl) || usedQ;
         S.playQ = usedQ;
         setPlayQDisplay(usedQ);
         try {
@@ -7675,6 +7772,17 @@ function paintNow(song) {
       updateMediaPositionState();
     } catch (eLm) {}
   });
+  var _lastAudioErrAt = 0;
+  on(audio, "error", function () {
+    try {
+      if (!audio.src || audio.paused) return;
+      var now = Date.now();
+      if (now - _lastAudioErrAt < 2500) return;
+      _lastAudioErrAt = now;
+      setPlaying(false);
+      setMediaPlaybackState(false);
+    } catch (eErr) {}
+  });
   // 后台/锁屏时保持与系统控件同步
   document.addEventListener("visibilitychange", function () {
     try {
@@ -8686,17 +8794,20 @@ function paintNow(song) {
     renderLibRecent();
   }
 
-  /* ========== 本地下载：IndexedDB 存文件 + 导出到系统 ========== */
+  /* ========== 本地下载：IndexedDB 存文件/大脚本 + 本地播放 + 导出到系统 ========== */
   var _dlDbP = null;
   function dlDb() {
     if (_dlDbP) return _dlDbP;
     _dlDbP = new Promise(function (resolve, reject) {
       try {
-        var req = indexedDB.open("aq_music_files_v1", 1);
+        var req = indexedDB.open("aq_music_files_v1", 2);
         req.onupgradeneeded = function () {
           var db = req.result;
           if (!db.objectStoreNames.contains("files")) {
             db.createObjectStore("files", { keyPath: "id" });
+          }
+          if (!db.objectStoreNames.contains("scripts")) {
+            db.createObjectStore("scripts", { keyPath: "id" });
           }
         };
         req.onsuccess = function () { resolve(req.result); };
@@ -8706,6 +8817,80 @@ function paintNow(song) {
       }
     });
     return _dlDbP;
+  }
+  async function idbPutScript(id, text) {
+    try {
+      var db = await dlDb();
+      return await new Promise(function (resolve, reject) {
+        var tx = db.transaction("scripts", "readwrite");
+        tx.objectStore("scripts").put({ id: String(id), text: String(text || ""), ts: Date.now() });
+        tx.oncomplete = function () { resolve(true); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    } catch (e) { return false; }
+  }
+  async function idbGetScript(id) {
+    try {
+      var db = await dlDb();
+      return await new Promise(function (resolve) {
+        var tx = db.transaction("scripts", "readonly");
+        var req = tx.objectStore("scripts").get(String(id));
+        req.onsuccess = function () { resolve((req.result && req.result.text) || ""); };
+        req.onerror = function () { resolve(""); };
+      });
+    } catch (e) { return ""; }
+  }
+  async function idbDelScript(id) {
+    try {
+      var db = await dlDb();
+      return await new Promise(function (resolve) {
+        var tx = db.transaction("scripts", "readwrite");
+        tx.objectStore("scripts").delete(String(id));
+        tx.oncomplete = function () { resolve(true); };
+        tx.onerror = function () { resolve(false); };
+      });
+    } catch (e) { return false; }
+  }
+  var _lastLocalBlobUrl = "";
+  async function getLocalPlayUrl(song) {
+    if (!song) return "";
+    var k = keyOf(song);
+    // 1) 优先查本地 HttpServer 托管的原生下载文件（/downloads/...）
+    var item = (S.dl || []).find(function (x) { return x && keyOf(x) === k; });
+    if (item && (item.localUrl || item.localName)) {
+      var u = item.localUrl || ("/downloads/" + encodeURIComponent(item.localName));
+      if (u && u.indexOf("/downloads/") === 0) {
+        try {
+          var r = await fetch(u, { method: "HEAD", cache: "no-store" });
+          if (r && r.ok) return u;
+          // 文件已从磁盘移除，自动清理失效记录，避免死链
+          if (r && r.status === 404) {
+            S.dl = (S.dl || []).filter(function (x) { return keyOf(x) !== k; });
+            saveJSON("aq_dl", S.dl);
+            if (typeof window.__aqSyncDownloadsRecord === "function") {
+              window.__aqSyncDownloadsRecord(S.dl.map(cleanSongForStorage).filter(Boolean));
+            }
+            try { updateLibCounts(); updateDlBtn(); } catch (eUp) {}
+          }
+        } catch (eHead) {
+          // 离线无报错情况下直接返回同源路径兜底尝试
+          return u;
+        }
+      }
+    }
+    // 2) 回退查 IndexedDB Blob 文件
+    try {
+      var rec = await idbGetFile(dlKey(song));
+      if (rec && rec.blob && rec.blob.size > 1000) {
+        if (_lastLocalBlobUrl) {
+          try { URL.revokeObjectURL(_lastLocalBlobUrl); } catch (eRev) {}
+          _lastLocalBlobUrl = "";
+        }
+        _lastLocalBlobUrl = URL.createObjectURL(rec.blob);
+        return _lastLocalBlobUrl;
+      }
+    } catch (eIdb) {}
+    return "";
   }
   function dlKey(song) {
     return "dl_" + keyOf(song);
@@ -8950,19 +9135,23 @@ function paintNow(song) {
     card.className = "dl-prog-card";
     card.innerHTML =
       '<div class="dl-prog-header">' +
-        '<div class="dl-prog-title">正在下载 《' + (song.name || "歌曲") + '》</div>' +
+        '<div class="dl-prog-title" id="dlProgTitle"></div>' +
         '<div class="dl-prog-pct" id="dlProgPct">' + pct + '%</div>' +
       '</div>' +
-      '<div class="dl-prog-sub">' + (song.artist || song.singer || "未知歌手") + '</div>' +
+      '<div class="dl-prog-sub" id="dlProgSub"></div>' +
       '<div class="dl-prog-track"><div class="dl-prog-bar" id="dlProgBar" style="width:' + pct + '%"></div></div>' +
       '<div class="dl-prog-meta-row">' +
-        '<span id="dlProgSize">' + sizeText + '</span>' +
-        '<span id="dlProgSpeed">' + speedText + '</span>' +
+        '<span id="dlProgSize"></span>' +
+        '<span id="dlProgSpeed"></span>' +
       '</div>' +
       '<div class="dl-prog-actions">' +
         '<button type="button" class="dl-prog-btn-cancel" id="btnDlProgCancel">取消下载</button>' +
         '<button type="button" class="dl-prog-btn-close" id="btnDlProgClose">后台继续</button>' +
       '</div>';
+    card.querySelector("#dlProgTitle").textContent = "正在下载 《" + (song.name || "歌曲") + "》";
+    card.querySelector("#dlProgSub").textContent = song.artist || song.singer || "未知歌手";
+    card.querySelector("#dlProgSize").textContent = sizeText;
+    card.querySelector("#dlProgSpeed").textContent = speedText;
 
     card.querySelector("#btnDlProgCancel").onclick = function (ev) {
       if (ev) { try { ev.stopPropagation(); } catch (e) {} }
@@ -10130,9 +10319,6 @@ function paintNow(song) {
     var g = (list || []).slice();
     var r = shuffle(g.slice());
     renderTopDuo(g, r);
-    return;
-    var track = $("#featureTrack");
-
   }
 
   /* ========== 音质：从按钮向上弹出 ========== */
@@ -12284,12 +12470,12 @@ function renderHomePlaylists(list) {
     _queueLoadMoreBusy = false;
   }
 
-  function openQueueSheet() {
+  function openQueueSheet(forceRebuild) {
     var body = $("#sheetBody");
     var mask = $("#sheetMask");
     if (!body || !mask) return;
-    // 已打开则不重复构建，避免二次触发
-    if (mask.classList.contains("open") && body.querySelector(".q-list-title, [data-queue-sheet]")) {
+    // 已打开则不重复构建，避免二次触发（队列内删曲/清空传 forceRebuild=true）
+    if (!forceRebuild && mask.classList.contains("open") && body.querySelector(".q-list-title, [data-queue-sheet]")) {
       return;
     }
     var q = S.queue || [];
@@ -12307,15 +12493,37 @@ function renderHomePlaylists(list) {
     var nameColor = isDark ? "#f5f5f7" : "#1c1c1e";
     var subColor = isDark ? "rgba(235,235,245,0.45)" : "rgba(60,60,67,0.55)";
     var onBg = isDark ? "rgba(250,45,72,0.18)" : "rgba(250,45,72,0.10)";
+    var head = document.createElement("div");
+    head.className = "q-list-head";
     var title = document.createElement("div");
     title.className = "q-list-title";
     title.style.cssText =
-      "font-size:13px;font-weight:600;padding:14px 16px 12px;color:" + titleColor +
-      ";letter-spacing:0.02em;text-align:center";
+      "font-size:13px;font-weight:600;color:" + titleColor +
+      ";letter-spacing:0.02em;";
     title.textContent = "播放列表 · " + q.length + " 首";
-    body.appendChild(title);
+    head.appendChild(title);
+    if (q.length) {
+      var clrBtn = document.createElement("button");
+      clrBtn.type = "button";
+      clrBtn.className = "q-clear-btn";
+      clrBtn.textContent = "清空";
+      clrBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        S.queue = [];
+        S.idx = -1;
+        try { _playGen++; } catch (eG) {}
+        try { audio.pause(); audio.removeAttribute("src"); audio.load(); } catch (eA) {}
+        setPlaying(false);
+        try { setMediaPlaybackState(false); } catch (eM) {}
+        try { var m = $("#mini"); if (m) m.classList.remove("show"); } catch (eMini) {}
+        closeSheet();
+        toast("已清空播放列表");
+      });
+      head.appendChild(clrBtn);
+    }
+    body.appendChild(head);
     // 吞掉打开瞬间落到 sheet 上的幽灵点击
-    _queueSheetGuardUntil = Date.now() + 450;
+    if (!forceRebuild) _queueSheetGuardUntil = Date.now() + 450;
     if (!q.length) {
       var empty = document.createElement("div");
       empty.className = "empty";
@@ -12362,7 +12570,40 @@ function renderHomePlaylists(list) {
           wave.innerHTML = "<i></i><i></i><i></i><i></i><i></i>";
           row.appendChild(wave);
         }
+        var delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "q-row-del";
+        delBtn.setAttribute("aria-label", "从播放列表移除");
+        delBtn.textContent = "✕";
+        delBtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          if (Date.now() < _queueSheetGuardUntil) return;
+          if (!S.queue || i >= S.queue.length) return;
+          if (S.queue.length <= 1) {
+            S.queue = [];
+            S.idx = -1;
+            try { _playGen++; } catch (eG) {}
+            try { audio.pause(); audio.removeAttribute("src"); audio.load(); } catch (eA) {}
+            setPlaying(false);
+            try { var m = $("#mini"); if (m) m.classList.remove("show"); } catch (eMini) {}
+            closeSheet();
+            return;
+          }
+          var wasCur = i === S.idx;
+          S.queue.splice(i, 1);
+          if (i < S.idx) {
+            S.idx--;
+          } else if (wasCur) {
+            if (S.idx >= S.queue.length) S.idx = 0;
+          }
+          openQueueSheet(true);
+          if (wasCur && S.queue[S.idx]) {
+            play(S.queue[S.idx], S.queue);
+          }
+        });
+        row.appendChild(delBtn);
         row.addEventListener("click", function (ev) {
+          if (ev && ev.target && ev.target.closest && ev.target.closest(".q-row-del")) return;
           if (Date.now() < _queueSheetGuardUntil) {
             if (ev) { try { ev.preventDefault(); ev.stopPropagation(); } catch (e0) {} }
             return;
@@ -12391,7 +12632,7 @@ function renderHomePlaylists(list) {
       }
     }
     mask.classList.add("open");
-    pushSheetHistory();
+    if (!forceRebuild) pushSheetHistory();
   }
 
   var TITLES = { home: "现在就听", search: "搜索", lib: "资料库", set: "设置" };
@@ -12670,6 +12911,28 @@ function renderHomePlaylists(list) {
     if (!list.length) {
       panel.innerHTML = '<div class="empty" style="padding:16px 0">空空如也</div>';
       return;
+    }
+    if (type === "recent") {
+      var rHead = document.createElement("div");
+      rHead.className = "dl-panel-head";
+      var stat = document.createElement("span");
+      stat.className = "dl-stat";
+      stat.textContent = "最近 " + Math.min(list.length, 80) + " 首";
+      var rClr = document.createElement("button");
+      rClr.type = "button";
+      rClr.className = "lib-clear-btn";
+      rClr.textContent = "清空记录";
+      rClr.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        S.recent = [];
+        saveJSON("aq_recent", S.recent);
+        updateLibCounts();
+        fillLibPanel("recent");
+        toast("已清空最近播放");
+      });
+      rHead.appendChild(stat);
+      rHead.appendChild(rClr);
+      panel.appendChild(rHead);
     }
     list.slice(0, 80).forEach(function (s) {
       panel.appendChild(songRow(s, list));
@@ -13054,64 +13317,6 @@ function renderHomePlaylists(list) {
     $$("#segQ button").forEach(function (b) { b.classList.toggle("on", b.dataset.q === S.quality); });
   }
 
-  /* ========== 本地音源 JS 导入 ========== */
-  function importLxFile(file) {
-    if (!file) return;
-    var reader = new FileReader();
-    reader.onload = function () {
-      try {
-        var text = String(reader.result || "");
-        if (text.length < 50) { toast("文件太短，不像音源脚本"); return; }
-        if (text.length > 500000) {
-          toast("文件过大，已截取前 500KB");
-          text = text.slice(0, 500000);
-        }
-        S.lxScript = text;
-        localStorage.setItem("aq_lx_script", text);
-
-        var nm = (file.name || "LX音源").replace(/\.js$/i, "");
-        var mName = text.match(/@name\s+(.+)/);
-        if (mName) nm = mName[1].trim().slice(0, 40);
-
-        // 每个脚本独立 id，可同时导入多个第三方源
-        var id = "lx_" + nm.replace(/[^\w\u4e00-\u9fff]+/g, "_").slice(0, 24);
-        var exists = (S.sources || []).find(function (s) {
-          return s && (s.id === id || (s.name === nm && s.type === "js"));
-        });
-        if (exists) {
-          exists.name = nm;
-          exists.script = text;
-          exists.lxScript = text;
-          exists.type = "js";
-          exists.enabled = true;
-          exists.platforms = ["qq", "netease", "kugou", "kuwo", "migu"];
-        } else {
-          S.sources = (S.sources || []).concat([{
-            id: id,
-            name: nm,
-            platforms: ["qq", "netease", "kugou", "kuwo", "migu"],
-            type: "js",
-            url: "",
-            script: text,
-            lxScript: text,
-            enabled: true,
-            builtin: false,
-          }]);
-        }
-        saveJSON("aq_sources", S.sources);
-        try { renderSrcList(); syncPlatBtn(); } catch (eR) {}
-
-        var st = $("#lxStatus");
-        if (st) st.textContent = "已导入：" + nm + "（" + Math.round(text.length / 1024) + "KB）· 已启用";
-        toast("已导入并启用：" + nm);
-      } catch (e) {
-        console.warn(e);
-        toast("导入失败");
-      }
-    };
-    reader.readAsText(file);
-  }
-
   /* ========== Bind ========== */
   $$(".tab").forEach(function (t) { on(t, "click", function () { go(t.dataset.p); }); });
   on($("#btnRefresh"), "click", refreshRecommend);
@@ -13148,8 +13353,9 @@ function renderHomePlaylists(list) {
   } catch (eGoWrap) {}
   // 滚动主内容区时关闭
   (function () {
-    var main = document.getElementById("main") || document.querySelector(".main") || document.querySelector("#pages");
-    var targets = [main, document.getElementById("homeScroll"), document.getElementById("p-home"), document.getElementById("p-search"), document.querySelector('.page[data-p="search"]')].filter(Boolean);
+    var pages = $$(".page");
+    var main = document.querySelector(".pages") || document.getElementById("main");
+    var targets = [main].concat(pages).filter(Boolean);
     if (!targets.length) targets = [document];
     targets.forEach(function (el) {
       el.addEventListener("scroll", function () {
@@ -13364,6 +13570,7 @@ function renderHomePlaylists(list) {
     st = setTimeout(function () { doSearch(); }, 450);
   });
   on($("#qInput"), "keydown", function (e) { if (e.key === "Enter") { clearTimeout(st); doSearch(); } });
+  on($("#qInput"), "search", function () { clearTimeout(st); doSearch(); });
   $$(".search-tab").forEach(function (tab) {
     on(tab, "click", function () {
       searchTab = tab.dataset.tab || "song";
@@ -13950,14 +14157,17 @@ function renderHomePlaylists(list) {
       var plats = srcPlatforms(src);
       if (!plats.length) plats = ["qq"];
 
-      // 平台芯片：与测试结果联动（绿/红）
-      var platRowHtml = '<div class="src-plat-row">';
+      // 平台芯片：与测试结果联动（绿/红），用 textContent 渲染
+      var platRowEl = document.createElement("div");
+      platRowEl.className = "src-plat-row";
       plats.forEach(function (p) {
         var st = src._platmap && src._platmap[p];
         var cls = st === true ? "ok" : st === false ? "fail" : (src._testing ? "testing" : "");
-        platRowHtml += '<span class="src-platchip ' + cls + '">' + (PLATFORM_LABEL[p] || p) + "</span>";
+        var chip = document.createElement("span");
+        chip.className = "src-platchip" + (cls ? " " + cls : "");
+        chip.textContent = PLATFORM_LABEL[p] || p;
+        platRowEl.appendChild(chip);
       });
-      platRowHtml += "</div>";
 
       // 右侧音质芯片（与平台测试联动：通过则绿）
       var sideHtml = "";
@@ -13992,7 +14202,7 @@ function renderHomePlaylists(list) {
         defBadge.textContent = "默认";
         nameEl.appendChild(defBadge);
       }
-      card.querySelector(".src-meta").innerHTML = platRowHtml;
+      card.querySelector(".src-meta").appendChild(platRowEl);
       var sw = card.querySelector(".src-switch");
       sw.onclick = function (ev) {
         try { ev.preventDefault(); ev.stopPropagation(); } catch (e0) {}
@@ -14039,6 +14249,15 @@ function renderHomePlaylists(list) {
         mkBtn("删除", "danger", function () {
           var removed = S.sources.splice(idx, 1)[0];
           saveJSON("aq_sources", S.sources);
+          if (removed) {
+            if (removed.id) {
+              try { delete _lxScriptTextCache["idb:" + removed.id]; } catch (eC1) {}
+              try { idbDelScript(removed.id); } catch (eC2) {}
+            }
+            if (removed.jsUrl) {
+              try { delete _lxScriptTextCache[removed.jsUrl]; } catch (eC3) {}
+            }
+          }
           if (removed && S.defaultSrcId && (removed.id === S.defaultSrcId || removed.name === S.defaultSrcId)) {
             S.defaultSrcId = "";
             try { localStorage.setItem("aq_play_src", ""); } catch (eDs0) {}
@@ -14301,12 +14520,23 @@ function renderHomePlaylists(list) {
         });
         if (!plats.length) { toast("请至少选一个平台"); return; }
         var url = ($("#srcEdUrl").value || "").trim();
+        var oldJsUrl = item.jsUrl || "";
         item.name = name;
         item.platforms = plats;
         item.platform = plats[0];
         if (url) {
-          if (/\.js(\?|$)/i.test(url) || /script/i.test(url)) item.jsUrl = url;
-          else item.url = url.replace(/\/$/, "");
+          if (/\.js(\?|$)/i.test(url) || /script/i.test(url)) {
+            if (oldJsUrl && oldJsUrl !== url) {
+              try { delete _lxScriptTextCache[oldJsUrl]; } catch (eC0) {}
+              delete item.script;
+              delete item.lxScript;
+              delete item.scriptInIdb;
+              try { idbDelScript(item.id); } catch (eC1) {}
+            }
+            item.jsUrl = url;
+          } else {
+            item.url = url.replace(/\/$/, "");
+          }
         }
         saveJSON("aq_sources", S.sources);
         renderSrcList();
@@ -14327,18 +14557,34 @@ function renderHomePlaylists(list) {
     ed.classList.add("open");
   }
 
+  function isValidScriptBody(t) {
+    if (!t || typeof t !== "string") return false;
+    var s = t.trim();
+    if (s.length < 30) return false;
+    // 排除网页 404 / 网关错误页被误当 JS 脚本
+    if (/^<!DOCTYPE|^<html\b|^<head\b|^<body\b/i.test(s)) return false;
+    return true;
+  }
+
   async function fetchJsScript(url) {
     url = String(url || "").trim();
     if (!url) throw new Error("empty url");
-    // 直连
+    // 1) 直连
     try {
       var r = await fetch(url, { mode: "cors", credentials: "omit" });
       if (r.ok) {
         var t = await r.text();
-        if (t && t.length > 20) return t;
+        if (isValidScriptBody(t)) return t;
       }
     } catch (e) {}
-    // 代理兜底
+    // 2) 原生 HTTP 桥兜底（绕过 CORS，无需依赖第三方公共代理）
+    try {
+      if (typeof window.__aqHttpPush === "function") {
+        var nt = await window.__aqHttpPush(url, { timeout: 18 });
+        if (isValidScriptBody(nt)) return nt;
+      }
+    } catch (eNative) {}
+    // 3) 代理兜底
     var proxies = [
       "https://api.allorigins.win/raw?url=" + encodeURIComponent(url),
       "https://api.codetabs.com/v1/proxy?quest=" + encodeURIComponent(url),
@@ -14348,10 +14594,15 @@ function renderHomePlaylists(list) {
         var r2 = await fetch(proxies[i], { mode: "cors", credentials: "omit" });
         if (!r2.ok) continue;
         var t2 = await r2.text();
-        if (t2 && t2.length > 20) return t2;
+        if (isValidScriptBody(t2)) return t2;
       } catch (e2) {}
     }
     throw new Error("fetch failed");
+  }
+
+  function setSrcAddHint(msg) {
+    var el = $("#srcAddHint") || document.querySelector("#p-set #srcAddHint");
+    if (el) el.textContent = msg;
   }
 
   var _srcAddPending = false;
@@ -14369,14 +14620,14 @@ function renderHomePlaylists(list) {
     var btn = $("#btnSrcAdd");
 
     if (!name) {
-      var hint = document.querySelector(".set-hint");
-      if (hint) hint.textContent = "请填写音源名称";
+      setSrcAddHint("请填写音源名称");
+      toast("请填写音源名称");
       _srcAddPending = false;
       return;
     }
     if (!jsUrl || !/^https?:\/\//i.test(jsUrl)) {
-      var h2 = document.querySelector("#page-set .set-hint");
-      if (h2) h2.textContent = "请填写有效的 JS 在线地址（https://…）";
+      setSrcAddHint("请填写有效的 JS 在线地址（https://…）");
+      toast("请填写有效的 JS 在线地址");
       _srcAddPending = false;
       return;
     }
@@ -14387,16 +14638,20 @@ function renderHomePlaylists(list) {
     }
     try {
       var script = await fetchJsScript(jsUrl);
-      if (script.length > 400000) script = script.slice(0, 400000);
+      var itemId = "custom_" + Date.now();
+      // 不截断、不塞进 localStorage：缓存进内存 + IndexedDB，避免撑爆 5MB 配额或语法截断损坏
+      _lxScriptTextCache[jsUrl] = script;
+      _lxScriptTextCache["idb:" + itemId] = script;
+      var savedIdb = await idbPutScript(itemId, script);
       var item = {
-        id: "custom_" + Date.now(),
+        id: itemId,
         name: name,
         platform: platform,
         platforms: plats,
         type: "js",
         jsUrl: jsUrl,
         url: "",
-        script: script,
+        scriptInIdb: !!savedIdb,
         enabled: true,
         builtin: false,
       };
@@ -14410,11 +14665,12 @@ function renderHomePlaylists(list) {
       if ($("#srcName")) $("#srcName").value = "";
       if ($("#srcJsUrl")) $("#srcJsUrl").value = "";
       renderSrcList();
-      var h3 = document.querySelector("#page-set .set-hint");
-      if (h3) h3.textContent = "已导入：" + name + "（" + Math.round(script.length / 1024) + " KB）";
+      var okMsg = "已导入：" + name + "（" + Math.round(script.length / 1024) + " KB）";
+      setSrcAddHint(okMsg);
+      toast(okMsg);
     } catch (err) {
-      var h4 = document.querySelector("#page-set .set-hint");
-      if (h4) h4.textContent = "导入失败，请检查地址或跨域";
+      setSrcAddHint("导入失败，请检查地址或网络");
+      toast("导入失败，请检查地址或网络");
       console.warn("import js fail", err);
     } finally {
       _srcAddPending = false;
@@ -14425,11 +14681,28 @@ function renderHomePlaylists(list) {
     }
   }
   on($("#btnSrcAdd"), "click", handleSrcAdd);
-  // webview（包括 FongMi）上 click 事件偶发不响应，追加 touchend 兜底
-  on($("#btnSrcAdd"), "touchend", function (e) {
-    e.preventDefault();
-    handleSrcAdd();
-  });
+  // webview（包括 FongMi）上 click 事件偶发不响应，追加轻点 touchend 兜底（滑动 > 10px 不触发）
+  (function () {
+    var addBtn = $("#btnSrcAdd");
+    if (!addBtn) return;
+    var sx = 0, sy = 0, moved = false;
+    on(addBtn, "touchstart", function (e) {
+      var t = e.touches && e.touches[0];
+      sx = t ? t.clientX : 0;
+      sy = t ? t.clientY : 0;
+      moved = false;
+    }, { passive: true });
+    on(addBtn, "touchmove", function (e) {
+      var t = e.touches && e.touches[0];
+      if (!t) return;
+      if (Math.abs(t.clientX - sx) > 10 || Math.abs(t.clientY - sy) > 10) moved = true;
+    }, { passive: true });
+    on(addBtn, "touchend", function (e) {
+      if (moved) return;
+      e.preventDefault();
+      handleSrcAdd();
+    });
+  })();
 
   // 本地 JS 音源文件导入：透明 file input 直接覆盖在按钮上方，绕过 webview 对 programmatic click 的限制
   // 注意：不要再用 js 去调 input.click()，在 FongMi / iOS / 部分 Android WebView 里会被拦截
@@ -14437,38 +14710,40 @@ function renderHomePlaylists(list) {
     var file = e.target && e.target.files && e.target.files[0];
     if (!file) return;
     var reader = new FileReader();
-    reader.onload = function () {
+    reader.onload = async function () {
       try {
         var script = String(reader.result || "");
-        if (script.length < 50) {
-          toast("文件太短，不像音源脚本");
+        if (!isValidScriptBody(script)) {
+          toast("文件内容过短或不是有效的 JS 音源脚本");
           return;
-        }
-        if (script.length > 400000) {
-          toast("文件过大，已截取前 400KB");
-          script = script.slice(0, 400000);
         }
         var name = ($("#srcName") && $("#srcName").value || "").trim();
         if (!name) {
-          name = (file.name || "本地音源").replace(/\.js$/i, "");
+          var mName = script.match(/@name\s+([^\r\n]+)/);
+          name = mName ? mName[1].trim().slice(0, 40) : (file.name || "本地音源").replace(/\.js$/i, "");
         }
         var plats = [];
         $$("#srcAddPlats input[type=checkbox]:checked").forEach(function (c) {
           plats.push(c.value);
         });
         if (!plats.length) plats = ["qq"];
+        var itemId = "src_" + Date.now();
+        _lxScriptTextCache["idb:" + itemId] = script;
+        var savedIdb = await idbPutScript(itemId, script);
         var item = {
-          id: "src_" + Date.now(),
+          id: itemId,
           name: name,
+          platform: plats[0],
           platforms: plats,
           type: "js",
           jsUrl: "",
           url: "",
-          script: script,
+          scriptInIdb: !!savedIdb,
           enabled: true,
           builtin: false,
           fromFile: file.name || "",
         };
+        if (!savedIdb && script.length <= 200000) item.script = script;
         var mApi = script.match(/https?:\/\/[a-zA-Z0-9._\-:/]+(?:lxmusic|yuafeng|music|api)[a-zA-Z0-9._\-:/]*/i);
         if (!mApi) mApi = script.match(/https?:\/\/[a-zA-Z0-9._\-:/]+/);
         if (mApi) item.url = mApi[0].replace(/\/$/, "");
@@ -14476,9 +14751,13 @@ function renderHomePlaylists(list) {
         saveJSON("aq_sources", S.sources);
         if ($("#srcName")) $("#srcName").value = "";
         renderSrcList();
-        toast("已导入本地音源：" + name);
+        try { syncPlatBtn(); } catch (eSp) {}
+        var okMsg = "已导入本地音源：" + name + "（" + Math.round(script.length / 1024) + " KB）";
+        setSrcAddHint(okMsg);
+        toast(okMsg);
       } catch (err) {
         console.warn(err);
+        setSrcAddHint("本地导入失败");
         toast("本地导入失败");
       }
       try { e.target.value = ""; } catch (e2) {}

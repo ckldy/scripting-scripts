@@ -5,6 +5,31 @@ import { Script, Path } from "scripting"
 
 declare const fetch: any
 declare const DownloadManager: any
+declare const SharedAudioSession: any
+
+function sanitizeDownloadFilename(raw: string): string {
+  return String(raw || "").replace(/[\\/:*?"<>|\r\n\t]/g, "_").trim()
+}
+
+async function ensurePlaybackAudioSession(): Promise<void> {
+  try {
+    if (typeof SharedAudioSession === "undefined") return
+    try {
+      await SharedAudioSession.configure({
+        category: "playback",
+        mode: "default",
+        routeSharingPolicy: "longFormAudio",
+      })
+    } catch (eCfg) {
+      try {
+        await SharedAudioSession.setCategory("playback", [])
+      } catch (eCat) {}
+    }
+    await SharedAudioSession.setActive(true)
+  } catch (e) {
+    console.warn("[audioSession]", e)
+  }
+}
 
 const activeDownloadTasks = new Map<string, any>()
 
@@ -25,9 +50,8 @@ async function getDlQueue(): Promise<any> {
 async function nativeDownloadFile(params: any, webView: WebViewController): Promise<any> {
   const id = String(params?.__id || "")
   const url = String(params?.url || "")
-  let filename = String(params?.filename || "")
+  let filename = sanitizeDownloadFilename(String(params?.filename || ""))
   if (!url) return { ok: false, error: "缺少下载地址" }
-  filename = filename.replace(/[\\/:*?"<>|\r\n\t]/g, "_").trim()
   if (!filename) filename = "song_" + Date.now() + ".mp3"
 
   try {
@@ -62,9 +86,13 @@ async function nativeDownloadFile(params: any, webView: WebViewController): Prom
 
     if (id) {
       activeDownloadTasks.set(id, task)
+      let lastProgAt = 0
       task.onProgress = (p: any) => {
         try {
           const fraction = typeof p?.fractionCompleted === "number" ? p.fractionCompleted : 0
+          const now = Date.now()
+          if (fraction < 1 && now - lastProgAt < 80) return
+          lastProgAt = now
           const completed = Number(p?.completedBytes) || 0
           const total = Number(p?.totalBytes) || 0
           const speed = Number(p?.bytesPerSecond) || 0
@@ -128,7 +156,29 @@ function readSavedDownloads(): any[] {
   try {
     if (!FileManager.existsSync(DOWNLOADS_RECORD_FILE)) return []
     const arr = JSON.parse(FileManager.readAsStringSync(DOWNLOADS_RECORD_FILE))
-    return Array.isArray(arr) ? arr : []
+    if (!Array.isArray(arr)) return []
+    // 启动校验：剔除磁盘物理文件已缺失的幽灵记录，避免离线播放 404
+    const valid: any[] = []
+    let dirty = false
+    for (const item of arr) {
+      if (!item || typeof item !== "object") { dirty = true; continue }
+      const fname = sanitizeDownloadFilename(String(item.localName || ""))
+      if (fname) {
+        const fp = Path.join(DOWNLOADS_DIR, fname)
+        try {
+          if (!FileManager.existsSync(fp) || FileManager.statSync(fp).size < 1000) {
+            dirty = true
+            continue
+          }
+        } catch (eSt) {
+          dirty = true
+          continue
+        }
+      }
+      valid.push(item)
+    }
+    if (dirty) writeSavedDownloads(valid)
+    return valid
   } catch (e) {
     return []
   }
@@ -213,8 +263,37 @@ function jsonResponse(body: string): HttpResponse {
   })
 }
 
-/** QQ musicu 搜索：DoSearchForQQMusicDesktop（原生请求无 CORS 限制） */
+function mapQQSongList(list: any[]): any[] {
+  return (list || []).map((s: any) => {
+    const singer = (s.singer || []).map((a: any) => a.name).filter(Boolean).join(" / ")
+    const amid = (s.album && (s.album.mid || s.album.pmid)) || s.albummid || ""
+    const mid = s.mid || s.songmid || ""
+    return {
+      name: s.name || s.title || s.songname || "",
+      artist: singer || "未知",
+      songmid: mid,
+      id: mid,
+      albummid: amid,
+      album: (s.album && (s.album.title || s.album.name)) || s.albumname || "",
+      cover: amid ? "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + amid + ".jpg" : "",
+      interval: s.interval || 0,
+      source: "qq",
+    }
+  }).filter((s) => s.songmid && s.name)
+}
+
+/** QQ 搜索：client_search_cp 优先；空时回退 POST musicu.fcg（无 CORS 限制） */
 async function nativeSearchQQ(kw: string, page: number): Promise<any[]> {
+  const p = page || 1
+  try {
+    const cpUrl = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=" + p + "&n=30&w=" + encodeURIComponent(kw) + "&format=json&cr=1&new_json=1"
+    const r0 = await fetch(cpUrl, { headers: { Referer: "https://y.qq.com/", Accept: "application/json" }, timeout: 10 })
+    if (r0.ok) {
+      const j0 = await r0.json()
+      const list0 = mapQQSongList(j0?.data?.song?.list || [])
+      if (list0.length) return list0
+    }
+  } catch (e0) {}
   const payload = {
     comm: { ct: 19, cv: 1859, uin: 0, format: "json", platform: "yqq.json", needNewCode: 0 },
     req_1: {
@@ -223,35 +302,24 @@ async function nativeSearchQQ(kw: string, page: number): Promise<any[]> {
       param: {
         query: kw,
         num_per_page: 30,
-        page_num: page || 1,
+        page_num: p,
         search_type: 0,
       },
     },
   }
   try {
     const r = await fetch(
-      "https://u.y.qq.com/cgi-bin/musicu.fcg?data=" + encodeURIComponent(JSON.stringify(payload)),
-      { headers: { Referer: "https://y.qq.com/", Accept: "application/json" }, timeout: 12 },
+      "https://u.y.qq.com/cgi-bin/musicu.fcg",
+      {
+        method: "POST",
+        headers: { Referer: "https://y.qq.com/", "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(payload),
+        timeout: 12,
+      },
     )
     if (!r.ok) return []
     const j = await r.json()
-    const list = j?.req_1?.data?.body?.song?.list || []
-    // 映射为 app.js normSong 兼容结构
-    return (list as any[]).map((s: any) => {
-      const singer = (s.singer || []).map((a: any) => a.name).filter(Boolean).join(" / ")
-      const amid = (s.album && (s.album.mid || s.album.pmid)) || ""
-      return {
-        name: s.name || s.title || "",
-        artist: singer || "未知",
-        songmid: s.mid || "",
-        id: s.mid || "",
-        albummid: amid,
-        album: (s.album && (s.album.title || s.album.name)) || "",
-        cover: amid ? "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + amid + ".jpg" : "",
-        interval: s.interval || 0,
-        source: "qq",
-      }
-    }).filter((s) => s.songmid && s.name)
+    return mapQQSongList(j?.req_1?.data?.body?.song?.list || [])
   } catch (e) {
     console.warn("[nativeSearchQQ]", e)
     return []
@@ -460,7 +528,7 @@ async function main() {
   // 原生删除已下载音频文件桥
   await webView.addScriptMessageHandler("aqDeleteDownload", (params: any) => {
     const id = String(params?.__id || "")
-    const filename = String(params?.filename || "").replace(/[\\/:*?"<>|]/g, "_").trim()
+    const filename = sanitizeDownloadFilename(String(params?.filename || ""))
     let ok = false
     if (filename) {
       try {
@@ -490,16 +558,32 @@ async function main() {
     return null
   })
 
-  // 窗口控制桥：允许前端调用主动关闭页面并释放实例
+  // 窗口控制桥：允许前端调用主动关闭或最小化保活
   await webView.addScriptMessageHandler("closeWindow", () => {
     try {
       webView.dismiss()
     } catch (e) {}
     return null
   })
+  await webView.addScriptMessageHandler("minimizeWindow", () => {
+    ;(async () => {
+      try {
+        if (Script.supportsMinimization()) await Script.minimize()
+      } catch (e) {}
+    })()
+    return null
+  })
 
-  // 监听恢复事件（多窗口或后台唤醒时保持响应）
-  Script.onResume(() => {})
+  // 配置后台音频会话 + 启用滑动最小化保活（多窗口模式下系统自动忽略）
+  await ensurePlaybackAudioSession()
+  try {
+    if (Script.supportsMinimization()) Script.enableMinimize(true)
+  } catch (eMin) {}
+
+  // 监听恢复与异常事件（音频中断后切回重激活会话）
+  Script.onResume(() => {
+    ensurePlaybackAudioSession().catch(() => {})
+  })
 
   const ok = await webView.loadURL(base)
   if (!ok) {
@@ -543,35 +627,47 @@ async function main() {
           }
         });
       };
-      // 原生 QQ 搜索桥：也改走 aqHttpPush（旧的 postMessage 返回值模式拿不到结果）
+      // 原生 QQ 搜索桥：client_search_cp 优先 + POST musicu.fcg 兜底
       window.__nativeSearchQQ = function (kw, page) {
-        var payload = {
-          comm: { ct: 19, cv: 1859, uin: 0, format: "json", platform: "yqq.json", needNewCode: 0 },
-          req_1: {
-            method: "DoSearchForQQMusicDesktop",
-            module: "music.search.SearchCgiService",
-            param: { query: kw, num_per_page: 30, page_num: page || 1, search_type: 0 },
-          },
-        };
-        return window.__aqHttpPush(
-          "https://u.y.qq.com/cgi-bin/musicu.fcg?data=" + encodeURIComponent(JSON.stringify(payload)),
-          { headers: { Referer: "https://y.qq.com/", Accept: "application/json" }, timeout: 12 },
-        ).then(function (txt) {
+        var p = page || 1;
+        function mapList(list) {
+          return (list || []).map(function (s) {
+            var singer = (s.singer || []).map(function (a) { return a.name; }).filter(Boolean).join(" / ");
+            var amid = (s.album && (s.album.mid || s.album.pmid)) || s.albummid || "";
+            var mid = s.mid || s.songmid || "";
+            return {
+              name: s.name || s.title || s.songname || "", artist: singer || "未知",
+              songmid: mid, id: mid, albummid: amid,
+              album: (s.album && (s.album.title || s.album.name)) || s.albumname || "",
+              cover: amid ? "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + amid + ".jpg" : "",
+              interval: s.interval || 0, source: "qq",
+            };
+          }).filter(function (s) { return s.songmid && s.name; });
+        }
+        var cpUrl = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=" + p + "&n=30&w=" + encodeURIComponent(kw) + "&format=json&cr=1&new_json=1";
+        return window.__aqHttpPush(cpUrl, { headers: { Referer: "https://y.qq.com/", Accept: "application/json" }, timeout: 10 }).then(function (txt0) {
           try {
-            var j = JSON.parse(txt);
-            var list = (j && j.req_1 && j.req_1.data && j.req_1.data.body && j.req_1.data.body.song && j.req_1.data.body.song.list) || [];
-            return list.map(function (s) {
-              var singer = (s.singer || []).map(function (a) { return a.name; }).filter(Boolean).join(" / ");
-              var amid = (s.album && (s.album.mid || s.album.pmid)) || "";
-              return {
-                name: s.name || "", artist: singer || "未知",
-                songmid: s.mid || "", id: s.mid || "", albummid: amid,
-                album: (s.album && (s.album.title || s.album.name)) || "",
-                cover: amid ? "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + amid + ".jpg" : "",
-                interval: s.interval || 0, source: "qq",
-              };
-            }).filter(function (s) { return s.songmid && s.name; });
-          } catch (e) { return []; }
+            var j0 = JSON.parse(txt0);
+            var l0 = mapList(j0 && j0.data && j0.data.song && j0.data.song.list);
+            if (l0.length) return l0;
+          } catch (e0) {}
+          var payload = {
+            comm: { ct: 19, cv: 1859, uin: 0, format: "json", platform: "yqq.json", needNewCode: 0 },
+            req_1: {
+              method: "DoSearchForQQMusicDesktop",
+              module: "music.search.SearchCgiService",
+              param: { query: kw, num_per_page: 30, page_num: p, search_type: 0 },
+            },
+          };
+          return window.__aqHttpPush(
+            "https://u.y.qq.com/cgi-bin/musicu.fcg",
+            { method: "POST", headers: { Referer: "https://y.qq.com/", "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(payload), timeout: 12 },
+          ).then(function (txt) {
+            try {
+              var j = JSON.parse(txt);
+              return mapList(j && j.req_1 && j.req_1.data && j.req_1.data.body && j.req_1.data.body.song && j.req_1.data.body.song.list);
+            } catch (e) { return []; }
+          });
         });
       };
       // 原生关闭窗口桥
@@ -678,14 +774,22 @@ async function main() {
           window.webkit.messageHandlers.aqSaveDownloadsRecord.postMessage({ list: list || [] });
         } catch (e) {}
       };
+      // 注入最小化保活桥
+      window.__aqMinimize = function () {
+        try {
+          window.webkit.messageHandlers.minimizeWindow.postMessage({});
+        } catch (e) {}
+      };
     })();
   `)
 
-  await webView.present({ fullscreen: true, navigationTitle: "音乐大合集" })
-
-  webView.dispose()
-  server.stop()
-  Script.exit()
+  try {
+    await webView.present({ fullscreen: true, navigationTitle: "音乐大合集" })
+  } finally {
+    try { webView.dispose() } catch (e) {}
+    try { server.stop() } catch (e) {}
+    Script.exit()
+  }
 }
 
 main()

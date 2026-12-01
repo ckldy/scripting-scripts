@@ -4778,3 +4778,55 @@ html.dark .src-platchip.testing {
   border: none !important;
   text-decoration: none !important;
 }
+
+/* 10) 播放队列清空/单曲移除 & 最近播放清空栏 */
+.q-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px 10px;
+}
+.q-list-head .q-list-title {
+  padding: 0 !important;
+  text-align: left !important;
+}
+.q-clear-btn {
+  border: none;
+  background: transparent;
+  color: var(--pink);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.q-clear-btn:active { opacity: 0.6; }
+.q-row-del {
+  border: none;
+  background: transparent;
+  color: var(--label-3);
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  margin-left: 4px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.q-row-del:active { color: var(--pink); background: rgba(250,45,72,0.12); }
+.lib-clear-btn {
+  border: none;
+  background: transparent;
+  color: var(--pink);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 12px;
+  cursor: pointer;
+}
+.lib-clear-btn:active { opacity: 0.6; }
