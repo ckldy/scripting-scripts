@@ -16,6 +16,7 @@ import {
 } from "scripting"
 import { moduleManager } from "../core/moduleManager"
 import { appStore } from "../core/store"
+import { streamProxy } from "../core/streamProxy"
 import { coverUrlOf, displayTitle, type FollowEntry } from "../core/types"
 import { DetailView } from "./DetailView"
 import { HistoryView } from "./HistoryView"
@@ -125,7 +126,7 @@ export function FollowView() {
             {filtered.map((entry) => {
               const sid = entry.drama.source || entry.drama.id.split(":")[0]
               const mod = moduleManager.getModule(sid)
-              const cover = coverUrlOf(entry.drama)
+              const cover = streamProxy.imageUrlFor(coverUrlOf(entry.drama))
               const blurred = blurMode === "all" || (blurMode === "adult" && !!mod?.manifest.adult)
               return (
                 <NavigationLink

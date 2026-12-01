@@ -227,6 +227,21 @@ function parseModuleUrl(raw: string) {
   }
 }
 
+function splitSetCookieLines(values: string[]): string[] {
+  const out: string[] = []
+  for (const raw of values) {
+    const text = String(raw ?? "")
+    if (!text.trim()) continue
+    // 逗号后紧跟 name= 才视为下一条 Set-Cookie；Expires 的逗号后是 " 01 Dec ..."，不会被误拆
+    const parts = text.split(/,(?=\s*[A-Za-z0-9!#$%&'*+.^_`|~-]+=)/)
+    for (const part of parts) {
+      const line = part.trim()
+      if (line) out.push(line)
+    }
+  }
+  return out
+}
+
 function headersToRecord(headers: Headers): Record<string, string[]> {
   const out: Record<string, string[]> = {}
   headers.forEach((value, key) => {
@@ -234,6 +249,20 @@ function headersToRecord(headers: Headers): Record<string, string[]> {
     if (!out[k]) out[k] = []
     out[k].push(value)
   })
+  // 模块按原样大小写读取 Set-Cookie；Headers 只按小写键聚合且会合并多值，这里补一份原始数组
+  const raw: string[] = []
+  const maybe = headers as unknown as { getSetCookie?: () => string[] }
+  if (typeof maybe.getSetCookie === "function") {
+    try {
+      const list = maybe.getSetCookie()
+      if (Array.isArray(list)) raw.push(...list.map((item) => String(item)))
+    } catch {
+      // 忽略：回退到已聚合的小写键
+    }
+  }
+  if (raw.length === 0) raw.push(...(out["set-cookie"] || []))
+  const lines = splitSetCookieLines(raw)
+  if (lines.length > 0) out["Set-Cookie"] = lines
   return out
 }
 

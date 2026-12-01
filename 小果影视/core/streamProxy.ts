@@ -36,11 +36,34 @@ function decodeKeyBytes(raw: MediaResult["hlsKey"]): Uint8Array | undefined {
   return undefined
 }
 
+const MOBILE_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024
+const MAX_IMAGE_CACHE = 120
+
+function needsDoubanImageProxy(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl.trim())
+    const h = u.hostname.toLowerCase()
+    return (u.protocol === "https:" || u.protocol === "http:") && (h === "doubanio.com" || h.endsWith(".doubanio.com"))
+  } catch {
+    return false
+  }
+}
+
 export class LocalStreamProxy {
   private server: http.Server | null = null
   private origin = ""
+  private readonly imageToken = crypto.randomBytes(16).toString("hex")
+  private readonly imageCache = new Map<string, { contentType: string; data: Buffer }>()
   private readonly sessions = new Map<string, StreamSession>()
   private starting: Promise<string> | null = null
+
+  imageUrlFor(rawUrl: string): string {
+    const url = rawUrl.trim()
+    if (!url || !this.origin || !needsDoubanImageProxy(url)) return url
+    return `${this.origin}/img/${this.imageToken}?u=${encodeURIComponent(url)}`
+  }
 
   async ensureStarted(): Promise<string> {
     if (this.origin && this.server) return this.origin
@@ -145,6 +168,7 @@ export class LocalStreamProxy {
 
   closeAll(): void {
     this.sessions.clear()
+    this.imageCache.clear()
     if (this.server) {
       try {
         this.server.close()
@@ -239,8 +263,15 @@ export class LocalStreamProxy {
         res.end()
         return
       }
-      const pathOnly = (req.url || "/").split("?")[0]
+      const rawReqUrl = req.url || "/"
+      const qIdx = rawReqUrl.indexOf("?")
+      const pathOnly = qIdx >= 0 ? rawReqUrl.slice(0, qIdx) : rawReqUrl
+      const queryPart = qIdx >= 0 ? rawReqUrl.slice(qIdx + 1) : ""
       const parts = pathOnly.replace(/^\/+|\/+$/g, "").split("/")
+      if (parts.length === 2 && parts[0] === "img") {
+        await this.handleImageRequest(method, parts[1], queryPart, res)
+        return
+      }
       if (parts.length !== 2) {
         res.statusCode = 404
         res.end("Not Found")
@@ -353,6 +384,88 @@ export class LocalStreamProxy {
         res.end()
       }
     }
+  }
+
+  private async handleImageRequest(
+    method: string,
+    token: string,
+    queryPart: string,
+    res: http.ServerResponse
+  ): Promise<void> {
+    if (token !== this.imageToken) {
+      res.statusCode = 403
+      res.end("Forbidden")
+      return
+    }
+    const targetUrl = new URLSearchParams(queryPart).get("u") || ""
+    if (!targetUrl || !needsDoubanImageProxy(targetUrl)) {
+      res.statusCode = 400
+      res.end("Bad Image URL")
+      return
+    }
+    validateExternalHttpUrl(targetUrl, false)
+
+    const cached = this.imageCache.get(targetUrl)
+    if (cached) {
+      this.imageCache.delete(targetUrl)
+      this.imageCache.set(targetUrl, cached)
+      res.statusCode = 200
+      res.setHeader("Content-Type", cached.contentType)
+      res.setHeader("Content-Length", String(cached.data.length))
+      res.setHeader("Cache-Control", "public, max-age=86400")
+      res.end(method === "HEAD" ? undefined : cached.data)
+      return
+    }
+
+    const upstream = await fetch(targetUrl, {
+      method,
+      headers: {
+        Referer: "https://movie.douban.com/",
+        "User-Agent": MOBILE_UA,
+        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+      },
+      timeout: 12,
+      handleRedirect: async (nextReq) => {
+        validateExternalHttpUrl(nextReq.url, false)
+        return nextReq
+      },
+    })
+    if (upstream.url) validateExternalHttpUrl(upstream.url, false)
+    if (upstream.status !== 200) {
+      res.statusCode = upstream.status || 502
+      res.end()
+      return
+    }
+    const ct = (upstream.headers.get("content-type") || "image/jpeg").split(";")[0].trim().toLowerCase()
+    if (!ct.startsWith("image/")) {
+      res.statusCode = 502
+      res.end("Invalid Image Content-Type")
+      return
+    }
+    if (method === "HEAD") {
+      res.statusCode = 200
+      res.setHeader("Content-Type", ct)
+      const cl = upstream.headers.get("content-length")
+      if (cl) res.setHeader("Content-Length", cl)
+      res.end()
+      return
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer())
+    if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) {
+      res.statusCode = 502
+      res.end("Image Size Out Of Range")
+      return
+    }
+    if (this.imageCache.size >= MAX_IMAGE_CACHE) {
+      const oldest = this.imageCache.keys().next().value
+      if (oldest !== undefined) this.imageCache.delete(oldest)
+    }
+    this.imageCache.set(targetUrl, { contentType: ct, data: buf })
+    res.statusCode = 200
+    res.setHeader("Content-Type", ct)
+    res.setHeader("Content-Length", String(buf.length))
+    res.setHeader("Cache-Control", "public, max-age=86400")
+    res.end(buf)
   }
 }
 

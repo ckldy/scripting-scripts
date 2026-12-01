@@ -13,15 +13,17 @@ import {
   Text,
   VStack,
   VideoPlaybackPlayer,
+  fetch,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "scripting"
 import { moduleManager } from "../core/moduleManager"
+import { validateExternalHttpUrl } from "../core/security"
 import { appStore } from "../core/store"
 import { streamProxy } from "../core/streamProxy"
-import { displayTitle, episodeNumberOf, type Chapter, type Drama, type PlayerDecodeMode } from "../core/types"
+import { displayTitle, episodeNumberOf, type Chapter, type Drama, type MediaResult, type PlayerDecodeMode } from "../core/types"
 
 export interface PlayerViewProps {
   drama: Drama
@@ -54,6 +56,88 @@ function formatMediaSummary(info: VideoPlaybackInfo): string {
   return parts.join(" · ")
 }
 
+function buildMediaCandidates(media: MediaResult): MediaResult[] {
+  const list: MediaResult[] = []
+  const seen = new Set<string>()
+  const add = (item: MediaResult) => {
+    const u = (item?.url || "").trim()
+    if (!u || seen.has(u)) return
+    seen.add(u)
+    list.push({
+      ...item,
+      url: u,
+      referer: item.referer ?? media.referer,
+      headers: item.headers ?? media.headers,
+      credentials: item.credentials ?? media.credentials,
+      hlsKey: item.hlsKey ?? media.hlsKey,
+    })
+  }
+  add(media)
+  if (Array.isArray(media.variants)) {
+    for (const v of media.variants) add(v)
+  }
+  return list
+}
+
+function variantLabel(item: MediaResult, idx: number): string {
+  let host = ""
+  try {
+    host = new URL(item.url).hostname
+  } catch {}
+  const q = item.quality && item.quality > 0 ? ` · ${item.quality}P` : ""
+  return `线路 ${idx + 1}${q}${host ? ` (${host})` : ""}`
+}
+
+async function probeMediaCandidate(
+  candidate: MediaResult,
+  authProvider?: (address: string, referer: string) => Promise<{ header: string; value: string } | null>
+): Promise<MediaResult | null> {
+  if (candidate.playlist && candidate.playlist.trim()) return candidate
+  try {
+    validateExternalHttpUrl(candidate.url, false)
+    const headers: Record<string, string> = { ...(candidate.headers || {}) }
+    const referer = candidate.credentials?.referer || candidate.referer || ""
+    if (referer) headers["Referer"] = referer
+    if (candidate.credentials?.origin) headers["Origin"] = candidate.credentials.origin
+    if (candidate.credentials?.cookie) headers["Cookie"] = candidate.credentials.cookie
+    if (candidate.credentials?.userAgent) headers["User-Agent"] = candidate.credentials.userAgent
+    if (authProvider) {
+      const auth = await authProvider(candidate.url, referer)
+      if (auth?.header && auth?.value) headers[auth.header] = auth.value
+    }
+    const isHls = new URL(candidate.url).pathname.toLowerCase().includes(".m3u8")
+    if (isHls) {
+      const resp = await fetch(candidate.url, {
+        method: "GET",
+        headers,
+        timeout: 5,
+        handleRedirect: async (nextReq) => {
+          validateExternalHttpUrl(nextReq.url, false)
+          return nextReq
+        },
+      })
+      if (resp.status !== 200) return null
+      const text = (await resp.text()).replace(/^\ufeff/, "").trim()
+      if (!text.startsWith("#EXTM3U")) return null
+      const finalUrl = resp.url || candidate.url
+      validateExternalHttpUrl(finalUrl, false)
+      return { ...candidate, url: finalUrl, playlist: text }
+    }
+    const resp = await fetch(candidate.url, {
+      method: "HEAD",
+      headers,
+      timeout: 5,
+      handleRedirect: async (nextReq) => {
+        validateExternalHttpUrl(nextReq.url, false)
+        return nextReq
+      },
+    })
+    return resp.status === 200 || resp.status === 206 ? candidate : null
+  } catch {
+    return null
+  }
+}
+
 export function PlayerView({
   drama,
   chapters,
@@ -72,6 +156,8 @@ export function PlayerView({
     appStore.settings.playerDecodeMode || "hardware4k"
   )
   const [mediaSummary, setMediaSummary] = useState<string>("")
+  const [variants, setVariants] = useState<MediaResult[]>([])
+  const [activeVariantIdx, setActiveVariantIdx] = useState(0)
   const [showEpisodesSheet, setShowEpisodesSheet] = useState(false)
   const [reloadNonce, setReloadNonce] = useState(0)
 
@@ -79,6 +165,8 @@ export function PlayerView({
   const proxyTokenRef = useRef<string | null>(null)
   const mountedRef = useRef(true)
   const lastSavedRef = useRef(0)
+  const manualVariantRef = useRef<number | null>(null)
+  const resolvedCacheRef = useRef<{ chapterId: string; candidates: MediaResult[] } | null>(null)
 
   const currentChapter = chapters[currentIndex]
   const sourceId = drama.source || drama.id.split(":")[0]
@@ -121,6 +209,7 @@ export function PlayerView({
     const offEnded = controller.on("ended", () => {
       if (!mountedRef.current) return
       if (appStore.settings.autoNextEpisode && currentIndex + 1 < chapters.length) {
+        manualVariantRef.current = null
         setCurrentIndex((prev) => prev + 1)
       }
     })
@@ -222,36 +311,109 @@ export function PlayerView({
         await SharedAudioSession.setActive(true).catch(() => {})
         await controller.stop().catch(() => {})
 
-        const media = await moduleManager.resolveMedia(
-          sourceId,
-          drama,
-          currentChapter,
-          currentIndex + 1,
-          chapters.length
-        )
-        if (cancelled) return
-
         const authProvider = moduleManager.getMediaAuthProvider(sourceId)
-        const needProxy = streamProxy.needsProxy(media, !!authProvider)
-        let playUrl = media.url
-        let headers: Record<string, string> | undefined = media.headers
+        let candidates: MediaResult[]
+        const cached = resolvedCacheRef.current
+        if (cached && cached.chapterId === currentChapter.id && cached.candidates.length > 0) {
+          candidates = cached.candidates
+        } else {
+          const media = await moduleManager.resolveMedia(
+            sourceId,
+            drama,
+            currentChapter,
+            currentIndex + 1,
+            chapters.length
+          )
+          if (cancelled) return
+          candidates = buildMediaCandidates(media)
+          resolvedCacheRef.current = { chapterId: currentChapter.id, candidates }
+        }
+        setVariants(candidates)
 
-        if (needProxy) {
-          const proxied = await streamProxy.openSession(sourceId, media, authProvider)
-          if (cancelled) {
-            streamProxy.releaseSession(proxied.token)
-            return
+        const manualIdx = manualVariantRef.current
+        let tryOrder: number[] = []
+        if (manualIdx != null && manualIdx >= 0 && manualIdx < candidates.length) {
+          tryOrder = [manualIdx, ...candidates.map((_, i) => i).filter((i) => i !== manualIdx)]
+        } else if (candidates.length > 1 && !candidates[0].playlist) {
+          let pickedIdx = -1
+          for (let start = 0; start < candidates.length && !cancelled; start += 5) {
+            const batchIndices = Array.from(
+              { length: Math.min(5, candidates.length - start) },
+              (_, k) => start + k
+            )
+            const probed = await Promise.all(
+              batchIndices.map(async (idx) => ({
+                idx,
+                res: await probeMediaCandidate(candidates[idx], authProvider),
+              }))
+            )
+            if (cancelled) return
+            const firstHit = probed.find((p) => p.res !== null)
+            if (firstHit && firstHit.res) {
+              candidates[firstHit.idx] = firstHit.res
+              pickedIdx = firstHit.idx
+              break
+            }
           }
-          proxyTokenRef.current = proxied.token
-          playUrl = proxied.url
-          headers = undefined
+          if (pickedIdx >= 0) {
+            tryOrder = [pickedIdx, ...candidates.map((_, i) => i).filter((i) => i !== pickedIdx)]
+          } else {
+            tryOrder = candidates.map((_, i) => i)
+          }
+        } else {
+          tryOrder = candidates.map((_, i) => i)
         }
 
         const startAt = currentIndex === initialIndex && initialPositionSec > 3 ? initialPositionSec : 0
-        const info = await openWithConfiguredDecoder(playUrl, headers, startAt)
-        if (cancelled) return
+        let openedInfo: VideoPlaybackInfo | null = null
+        let openedIdx = 0
+        let lastErr: unknown = null
 
-        setMediaSummary(formatMediaSummary(info))
+        for (const idx of tryOrder) {
+          if (cancelled) return
+          const candidate = candidates[idx]
+          let candidateToken: string | null = null
+          try {
+            const needProxy = streamProxy.needsProxy(candidate, !!authProvider)
+            let playUrl = candidate.url
+            let headers: Record<string, string> | undefined = candidate.headers
+            if (needProxy) {
+              const proxied = await streamProxy.openSession(sourceId, candidate, authProvider)
+              if (cancelled) {
+                streamProxy.releaseSession(proxied.token)
+                return
+              }
+              candidateToken = proxied.token
+              playUrl = proxied.url
+              headers = undefined
+            }
+            const info = await openWithConfiguredDecoder(playUrl, headers, startAt)
+            if (cancelled) {
+              streamProxy.releaseSession(candidateToken)
+              return
+            }
+            proxyTokenRef.current = candidateToken
+            openedInfo = info
+            openedIdx = idx
+            break
+          } catch (err) {
+            streamProxy.releaseSession(candidateToken)
+            lastErr = err
+            appStore.addDiagnostic(
+              "warn",
+              sourceId,
+              `线路 ${idx + 1} 打开失败: ${err instanceof Error ? err.message : String(err)}`
+            )
+          }
+        }
+
+        if (!openedInfo) {
+          throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || "所有线路均无法播放"))
+        }
+
+        setActiveVariantIdx(openedIdx)
+        const summary = formatMediaSummary(openedInfo)
+        setMediaSummary(candidates.length > 1 ? `线路 ${openedIdx + 1}/${candidates.length}${summary ? ` · ${summary}` : ""}` : summary)
         controller.playbackRate = rate
         controller.danmakuEnabled = danmakuOn
         if (danmakuOn && moduleManager.hasCapability(sourceId, "danmaku")) {
@@ -301,6 +463,20 @@ export function PlayerView({
           ),
           primaryAction: (
             <Menu title="更多" systemImage="ellipsis.circle">
+              {variants.length > 1 ? (
+                <Menu title={`线路 (${activeVariantIdx + 1}/${variants.length})`} systemImage="antenna.radiowaves.left.and.right">
+                  {variants.map((v, idx) => (
+                    <Button
+                      key={`${idx}_${v.url}`}
+                      title={idx === activeVariantIdx ? `✓ ${variantLabel(v, idx)}` : variantLabel(v, idx)}
+                      action={() => {
+                        manualVariantRef.current = idx
+                        setReloadNonce((n) => n + 1)
+                      }}
+                    />
+                  ))}
+                </Menu>
+              ) : null}
               <Menu title={`解码：${DECODE_MODE_LABELS[decodeMode]}`} systemImage="cpu">
                 {(["hardware4k", "auto", "system"] as PlayerDecodeMode[]).map((mode) => (
                   <Button
@@ -366,7 +542,10 @@ export function PlayerView({
                       key={ch.id}
                       action={() => {
                         setShowEpisodesSheet(false)
-                        if (idx !== currentIndex) setCurrentIndex(idx)
+                        if (idx !== currentIndex) {
+                          manualVariantRef.current = null
+                          setCurrentIndex(idx)
+                        }
                       }}
                     >
                       <HStack>
@@ -402,11 +581,23 @@ export function PlayerView({
               <Text foregroundStyle="white" font={14} multilineTextAlignment="center">
                 {errorMsg}
               </Text>
-              <Button
-                title="重试"
-                buttonStyle="borderedProminent"
-                action={() => setReloadNonce((n) => n + 1)}
-              />
+              <HStack spacing={12}>
+                <Button
+                  title="重试"
+                  buttonStyle="borderedProminent"
+                  action={() => setReloadNonce((n) => n + 1)}
+                />
+                {variants.length > 1 ? (
+                  <Button
+                    title="换下一线路"
+                    buttonStyle="bordered"
+                    action={() => {
+                      manualVariantRef.current = (activeVariantIdx + 1) % variants.length
+                      setReloadNonce((n) => n + 1)
+                    }}
+                  />
+                ) : null}
+              </HStack>
             </VStack>
           ) : (
             <VideoPlaybackPlayer
@@ -445,7 +636,10 @@ export function PlayerView({
             title="上一集"
             systemImage="backward.end.fill"
             disabled={currentIndex <= 0}
-            action={() => setCurrentIndex((p) => Math.max(0, p - 1))}
+            action={() => {
+              manualVariantRef.current = null
+              setCurrentIndex((p) => Math.max(0, p - 1))
+            }}
           />
           <Spacer />
           <Button
@@ -458,7 +652,10 @@ export function PlayerView({
             title="下一集"
             systemImage="forward.end.fill"
             disabled={currentIndex + 1 >= chapters.length}
-            action={() => setCurrentIndex((p) => Math.min(chapters.length - 1, p + 1))}
+            action={() => {
+              manualVariantRef.current = null
+              setCurrentIndex((p) => Math.min(chapters.length - 1, p + 1))
+            }}
           />
         </HStack>
 

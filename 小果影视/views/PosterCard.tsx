@@ -1,4 +1,5 @@
 import { Image, RoundedRectangle, Spacer, Text, VStack, ZStack, HStack } from "scripting"
+import { streamProxy } from "../core/streamProxy"
 import { coverUrlOf, displayTitle, totalEpisodeCountOf, type Drama } from "../core/types"
 
 export interface PosterCardProps {
@@ -9,7 +10,7 @@ export interface PosterCardProps {
 }
 
 export function PosterCard({ drama, blurred = false, badgeText, rank }: PosterCardProps) {
-  const cover = coverUrlOf(drama)
+  const cover = streamProxy.imageUrlFor(coverUrlOf(drama))
   const title = displayTitle(drama)
   const totalEp = totalEpisodeCountOf(drama)
   const subtext = (badgeText ?? drama.remark ?? drama.badge ?? "").trim() || (totalEp ? `共 ${totalEp} 集` : "\u00A0")

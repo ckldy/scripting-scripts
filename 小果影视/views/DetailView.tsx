@@ -15,6 +15,7 @@ import {
 } from "scripting"
 import { moduleManager } from "../core/moduleManager"
 import { appStore } from "../core/store"
+import { streamProxy } from "../core/streamProxy"
 import {
   coverUrlOf,
   displayTitle,
@@ -85,7 +86,7 @@ export function DetailView({ initialDrama }: { initialDrama: Drama }) {
     })
   }
 
-  const cover = coverUrlOf(drama)
+  const cover = streamProxy.imageUrlFor(coverUrlOf(drama))
   const title = displayTitle(drama)
   const blurMode = appStore.settings.coverBlurMode
   const blurred = blurMode === "all" || (blurMode === "adult" && !!modInfo?.manifest.adult)

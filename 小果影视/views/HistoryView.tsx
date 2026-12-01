@@ -14,6 +14,7 @@ import {
 } from "scripting"
 import { moduleManager } from "../core/moduleManager"
 import { appStore } from "../core/store"
+import { streamProxy } from "../core/streamProxy"
 import { coverUrlOf, displayTitle, type WatchEntry } from "../core/types"
 import { DetailView } from "./DetailView"
 
@@ -120,7 +121,7 @@ export function HistoryView() {
               {rows.map((entry) => {
                 const sid = entry.drama.source || entry.drama.id.split(":")[0]
                 const mod = moduleManager.getModule(sid)
-                const cover = coverUrlOf(entry.drama)
+                const cover = streamProxy.imageUrlFor(coverUrlOf(entry.drama))
                 const blurred = blurMode === "all" || (blurMode === "adult" && !!mod?.manifest.adult)
                 return (
                   <NavigationLink

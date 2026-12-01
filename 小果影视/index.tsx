@@ -5,6 +5,7 @@ import { AppRoot } from "./views/AppRoot"
 
 async function run() {
   await moduleManager.init()
+  await streamProxy.ensureStarted().catch(() => "")
   await Navigation.present({
     element: <AppRoot />,
   })
