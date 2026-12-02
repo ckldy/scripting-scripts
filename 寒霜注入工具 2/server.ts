@@ -14,6 +14,7 @@
  */
 
 import { Script, Path } from "scripting";
+import { anthropicToOpenAI, AnthropicSseConverter } from "./stream_engine";
 
 declare const fetch: any;
 /** Scripting 全局 Assistant 运行时（跟系统模型，读不到也不需要密钥） */
@@ -738,7 +739,274 @@ export async function resolveSystemModel(preferredProviderID?: string, avoidLoca
   };
 }
 
-/** 彻底剥掉模型输出的一切工具调用标记（DSML / antml / tool_call / XML 等），避免当成正文泄露给客户端 */
+/** 宽松 JSON 解析：兼容多行字符串里未转义的换行/制表符及尾逗号 */
+function tryParseJsonLenient(raw: string): any {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  try {
+    return JSON.parse(s);
+  } catch {}
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      if (esc) {
+        out += ch;
+        esc = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        esc = true;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "\n") { out += "\\n"; continue; }
+      if (ch === "\r") { out += "\\r"; continue; }
+      if (ch === "\t") { out += "\\t"; continue; }
+      out += ch;
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
+    }
+  }
+  const noTrailing = out.replace(/,\s*([}\]])/g, "$1");
+  try {
+    return JSON.parse(noTrailing);
+  } catch {
+    return null;
+  }
+}
+
+interface ChineseToolScan {
+  closed: boolean;
+  start: number;
+  end: number;
+  name: string;
+  rawArgs: string | null;
+}
+
+/** 扫描中文降级工具调用块：[调用工具 name 参数={...}] / [调用工具 name k="v" arr=[...]] / <调用工具 ...> */
+function scanChineseToolBlock(src: string, startIdx: number): ChineseToolScan | null {
+  const CLOSE_MAP: Record<string, string> = { "[": "]", "<": ">", "【": "】", "＜": "＞" };
+  const openCh = src[startIdx];
+  const closeCh = CLOSE_MAP[openCh];
+  if (!closeCh) return null;
+
+  const head = /^[<\[【＜]\s*([\/／]\s*)?调用工具(?=$|[\s>\]】＞\/])(?:\s+([A-Za-z_][\w.:-]*))?/i.exec(
+    src.slice(startIdx)
+  );
+  if (!head) return null;
+
+  let p = startIdx + head[0].length;
+  // 闭合标记：[/调用工具] / </调用工具>
+  if (head[1]) {
+    while (p < src.length && /\s/.test(src[p])) p++;
+    if (src[p] === closeCh || (openCh === "<" && src[p] === ">")) p++;
+    return { closed: true, start: startIdx, end: p, name: "", rawArgs: null };
+  }
+
+  const name = head[2] || "";
+  while (p < src.length && /\s/.test(src[p])) p++;
+
+  // A) 参数={...} / 参数 {...} / 直接 {...}
+  const bracePrefix = /^(?:(?:参数|arguments|args)\s*=?\s*)?\{/i.exec(src.slice(p));
+  if (bracePrefix) {
+    const braceStart = p + bracePrefix[0].length - 1;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let j = braceStart;
+    for (; j < src.length; j++) {
+      const ch = src[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          j++;
+          break;
+        }
+      }
+    }
+    if (depth !== 0) {
+      return { closed: false, start: startIdx, end: src.length, name, rawArgs: null };
+    }
+    let end = j;
+    while (end < src.length && /[\s>\]】＞\/]/.test(src[end])) end++;
+    const closeTag = /^<\/\s*调用工具\s*>/i.exec(src.slice(end));
+    if (closeTag) end += closeTag[0].length;
+    return { closed: true, start: startIdx, end, name, rawArgs: src.slice(braceStart, j) };
+  }
+
+  // B) key=value 属性风格（如 [调用工具 file_tool command="replace_in_file" edits=[...]]）或无参调用
+  const args: Record<string, any> = {};
+  let attrOk = !!name;
+
+  const decodeQuoted = (rawInner: string, quote: string): string => {
+    if (quote === '"') {
+      try {
+        return JSON.parse(`"${rawInner}"`);
+      } catch {}
+      try {
+        return JSON.parse(
+          `"${rawInner.replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t")}"`
+        );
+      } catch {}
+    }
+    return rawInner
+      .replace(/\\n/g, "\n")
+      .replace(/\\r/g, "\r")
+      .replace(/\\t/g, "\t")
+      .replace(/\\(["'\\/])/g, "$1");
+  };
+
+  while (p < src.length) {
+    while (p < src.length && /[\s,;]/.test(src[p])) p++;
+    if (p >= src.length) {
+      return { closed: false, start: startIdx, end: src.length, name, rawArgs: null };
+    }
+    if (openCh === "<" && src.slice(p, p + 2) === "/>") {
+      p += 2;
+      const closeTag = /^\s*<\/\s*调用工具\s*>/i.exec(src.slice(p));
+      if (closeTag) p += closeTag[0].length;
+      return { closed: true, start: startIdx, end: p, name, rawArgs: attrOk ? JSON.stringify(args) : null };
+    }
+    if (src[p] === closeCh) {
+      p += 1;
+      const closeTag = /^\s*<\/\s*调用工具\s*>/i.exec(src.slice(p));
+      if (closeTag) p += closeTag[0].length;
+      return { closed: true, start: startIdx, end: p, name, rawArgs: attrOk ? JSON.stringify(args) : null };
+    }
+
+    const km = /^([A-Za-z_][\w.-]*)\s*=\s*/.exec(src.slice(p));
+    if (!km) {
+      attrOk = false;
+      break;
+    }
+    const key = km[1];
+    p += km[0].length;
+    if (p >= src.length) {
+      return { closed: false, start: startIdx, end: src.length, name, rawArgs: null };
+    }
+
+    const ch = src[p];
+    if (ch === '"' || ch === "'") {
+      let k = p + 1;
+      let esc = false;
+      while (k < src.length) {
+        const c = src[k];
+        if (esc) {
+          esc = false;
+          k++;
+          continue;
+        }
+        if (c === "\\") {
+          esc = true;
+          k++;
+          continue;
+        }
+        if (c === ch) break;
+        k++;
+      }
+      if (k >= src.length) {
+        return { closed: false, start: startIdx, end: src.length, name, rawArgs: null };
+      }
+      args[key] = decodeQuoted(src.slice(p + 1, k), ch);
+      p = k + 1;
+    } else if (ch === "{" || ch === "[") {
+      let depth = 0;
+      let strQuote: string | null = null;
+      let esc = false;
+      let j = p;
+      for (; j < src.length; j++) {
+        const c = src[j];
+        if (strQuote) {
+          if (esc) esc = false;
+          else if (c === "\\") esc = true;
+          else if (c === strQuote) strQuote = null;
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          strQuote = c;
+          continue;
+        }
+        if (c === "{" || c === "[") depth++;
+        else if (c === "}" || c === "]") {
+          depth--;
+          if (depth === 0) {
+            j++;
+            break;
+          }
+        }
+      }
+      if (depth !== 0) {
+        return { closed: false, start: startIdx, end: src.length, name, rawArgs: null };
+      }
+      const rawCompound = src.slice(p, j);
+      p = j;
+      const parsedCompound = tryParseJsonLenient(rawCompound);
+      args[key] = parsedCompound !== null ? parsedCompound : rawCompound;
+    } else {
+      let k = p;
+      while (k < src.length && !/[\s,;\]】＞>]/.test(src[k])) k++;
+      const tok = src.slice(p, k);
+      p = k;
+      if (tok === "true") args[key] = true;
+      else if (tok === "false") args[key] = false;
+      else if (tok === "null") args[key] = null;
+      else if (/^-?\d+(\.\d+)?$/.test(tok)) args[key] = Number(tok);
+      else args[key] = tok;
+    }
+  }
+
+  // 回退扫描：属性语法损坏时，依然按括号配对找到闭合位置以便 stripToolMarkup 整块剥离
+  let depth = 0;
+  let strQuote: string | null = null;
+  let esc = false;
+  for (let j = p; j < src.length; j++) {
+    const c = src[j];
+    if (strQuote) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === strQuote) strQuote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      strQuote = c;
+      continue;
+    }
+    if (c === "{" || c === "[") {
+      depth++;
+      continue;
+    }
+    if ((c === "}" || (c === "]" && depth > 0)) && depth > 0) {
+      depth--;
+      continue;
+    }
+    if (depth === 0 && (c === closeCh || (openCh === "<" && c === ">"))) {
+      let end = j + 1;
+      const closeTag = /^\s*<\/\s*调用工具\s*>/i.exec(src.slice(end));
+      if (closeTag) end += closeTag[0].length;
+      return { closed: true, start: startIdx, end, name, rawArgs: null };
+    }
+  }
+  return { closed: false, start: startIdx, end: src.length, name, rawArgs: null };
+}
+
+/** 彻底剥掉模型输出的一切工具调用标记（DSML / antml / tool_call / XML / 中文降级调用等），避免当成正文泄露给客户端 */
 export function stripToolMarkup(input: string): string {
   if (!input) return "";
   let s = input;
@@ -750,7 +1018,7 @@ export function stripToolMarkup(input: string): string {
   s = s.replace(/(?:<\s*\/?\s*)?[｜|]{1,2}\s*DSML\b[\s\S]*?(?:<\s*\/\s*[｜|]{1,2}\s*DSML\b[^>]*>|[｜|]{1,2}\s*(?:call_end|calls_end|invoke_end)\b[｜|]*(?:\s*>)?)/gi, "");
 
   // 2. 块级清洗：任意分隔符变体的工具调用块（tool_calls / tool-tool_calls / function.calls …）
-  //    先成对吞掉（多跑几轮处理嵌套），再处理未闭合块与残留标签
+  //    先成对吞掉（多跑几轮处理嵌套），再清洗中文降级标记，最后处理未闭合块与残留标签
   const blockRe = new RegExp(
     `[<＜]\\s*(?:${TOOL_ANY_TAG_SRC})[^>＞]*[>＞][\\s\\S]*?[<＜]\\s*[\\/／]\\s*(?:${TOOL_ANY_TAG_SRC})\\s*[>＞]`,
     "gi"
@@ -760,6 +1028,26 @@ export function stripToolMarkup(input: string): string {
     if (next === s) break;
     s = next;
   }
+
+  // 3. 块级清洗：中文降级标记（[调用工具 ... 参数={...}] / [调用工具 name k="v" arr=[...]] / 未闭合截断块）
+  //    放在 2b 之前：防止 edits=[{"old_str":"<tool_calls>"}] 里的内部标签干扰 2b 截断
+  {
+    const cnOpenRe = /[<\[【＜]\s*(?:[\/／]\s*)?调用工具(?=$|[\s>\]】＞\/])/gi;
+    let out = "";
+    let cursor = 0;
+    let m: RegExpExecArray | null;
+    while ((m = cnOpenRe.exec(s)) !== null) {
+      if (m.index < cursor) continue;
+      const scanned = scanChineseToolBlock(s, m.index);
+      if (!scanned) continue;
+      out += s.slice(cursor, scanned.start);
+      cursor = scanned.end;
+      cnOpenRe.lastIndex = scanned.end;
+    }
+    out += s.slice(cursor);
+    s = out;
+  }
+  s = s.replace(/<\/\s*调用工具\s*>/gi, "");
 
   // 2b. 未闭合的工具块：从开标签起一律丢弃，绝不把参数正文留给客户端
   const openTag = new RegExp(`[<＜]\\s*[\\/／]?\\s*(?:${TOOL_ANY_TAG_SRC})`, "i").exec(s);
@@ -772,13 +1060,6 @@ export function stripToolMarkup(input: string): string {
     new RegExp(`[<＜]\\s*[\\/／]?\\s*(?:${TOOL_ANY_TAG_SRC})[^>＞]*[>＞]`, "gi"),
     ""
   );
-
-  // 3. 块级清洗：中文降级标记 ([调用工具 / <调用工具)
-  s = s.replace(
-    /[<\[【＜]\s*调用工具\s+[A-Za-z_][\w.:-]*\s+(?:参数|arguments|args)\s*=?\s*\{[\s\S]*?\}(?:\s*[\/>\]】＞]|\s*<\/\s*调用工具\s*>)?/gi,
-    ""
-  );
-  s = s.replace(/<\/\s*调用工具\s*>/gi, "");
 
   // 4. 残留孤立标签清洗
   s = s.replace(/<\s*\/?\s*[｜|]{1,2}[^>]*>/gi, "");
@@ -1015,14 +1296,15 @@ const TOOL_ANY_TAG_SRC = `(?:${TOOL_TAG_NAME_SRC})(?![\\w-])|${TOOL_TAG_CATCH_AL
 
 /** 任意可能开启工具调用块的标签起点（不含 JSON / DSML / 中文降级形态） */
 const TOOL_TAG_START_RE = new RegExp(
-  `[<＜]\\s*[\\/／]?\\s*(?:(?:${TOOL_TAG_NAME_SRC})(?![\\w-])|${TOOL_TAG_CATCH_ALL_SRC})`,
+  `[<＜]\\s*[\\/／]?\\s*(?:(?:${TOOL_TAG_NAME_SRC})(?![\\w-])|${TOOL_TAG_CATCH_ALL_SRC}|function\\s*=\\s*[A-Za-z_]|\\/\\s*function\\s*>)|\\[\\s*[\\/／]?\\s*(?:tool[-_.: ]{0,2}(?:calls?|invoke)|function[-_.: ]{0,2}calls?)\\s*\\]`,
   "i"
 );
 
 /** 任何可能开启工具调用块的标记（标签 / DSML / 中文降级 / JSON 形态） */
 const TOOL_MARKUP_START_RE = new RegExp(
   [
-    `[<＜]\\s*[\\/／]?\\s*(?:(?:${TOOL_TAG_NAME_SRC})(?![\\w-])|${TOOL_TAG_CATCH_ALL_SRC})`,
+    `[<＜]\\s*[\\/／]?\\s*(?:(?:${TOOL_TAG_NAME_SRC})(?![\\w-])|${TOOL_TAG_CATCH_ALL_SRC}|function\\s*=\\s*[A-Za-z_]|\\/\\s*function\\s*>)`,
+    `\\[\\s*[\\/／]?\\s*(?:tool[-_.: ]{0,2}(?:calls?|invoke)|function[-_.: ]{0,2}calls?)\\s*\\]`,
     `[｜|]{1,2}\\s*(?:DSML|calls|call_end|invoke|invoke_end|parameter)`,
     `[<\\[【＜]\\s*[\\/／]?\\s*调用工具`,
     `[<＜]\\s*[｜|]`,
@@ -1078,6 +1360,9 @@ const TOOL_MARKUP_PREFIXES = [
   "<调用工具",
   "【调用工具",
   "＜调用工具",
+  "[tool_calls",
+  "[tool_call",
+  "[tool_invoke",
 ];
 
 /**
@@ -1186,12 +1471,16 @@ export class StreamToolFilter {
       if (/^[<＜]\s*[\/／]?\s*[｜|]/.test(suffix)) return len;
       // 3) DSML 竖线标记 / [调用工具
       if (TOOL_MARKUP_PREFIXES.some((p) => p.length >= len && p.startsWith(suffix))) return len;
+      // 3b) [调用工具 / <调用工具 / 【调用工具 之间带空格或斜杠的成形前缀，及 <function= / [tool_calls
+      if (/^[<\[【＜]\s*[\/／]?\s*(?:调(?:用(?:工(?:具)?)?)?)?$/.test(suffix)) return len;
+      if (/^[<＜]\s*[\/／]?\s*function(?:\s*=\s*[a-z0-9_.:-]*)?$/i.test(suffix)) return len;
+      if (/^\[\s*[\/／]?\s*(?:tool[-_.: ]{0,2}(?:calls?|invoke)?|function[-_.: ]{0,2}(?:calls?)?)$/i.test(suffix)) return len;
     }
     // JSON 工具调用的键名正在成形：{"name  /  { "tool_calls"
     // 注意从 0 截取：{ 可能已随普通文本推走，不能因为 pushedLength 而看不见它
     const windowStart = Math.max(0, n - 64);
     const tail = text.slice(windowStart);
-    const keyInProgress = /\{\s*"[a-z_]*"?$/i.exec(tail);
+    const keyInProgress = /(?:\[\s*)?\{\s*(?:"[a-z_]*"?)?$/i.exec(tail);
     if (keyInProgress) return keyInProgress[0].length;
     return 0;
   }
@@ -1208,13 +1497,16 @@ export class StreamToolFilter {
     if (!candidate) return null;
 
     const start = candidate.index;
+    const preSlice = text.slice(this.pushedLength, start);
+    const arrMatch = /\[\s*$/.exec(preSlice);
+    const holdStart = arrMatch ? start - arrMatch[0].length : start;
     const end = this.findJsonObjectEnd(text, start);
     if (end < 0) {
-      // 对象还没闭合：从 start 起全部保留，等后续 chunk 判定
-      this.jsonHoldStart = start;
-      if (start > this.pushedLength) {
-        const out = text.slice(this.pushedLength, start);
-        this.pushedLength = start;
+      // 对象还没闭合：从 holdStart 起全部保留，等后续 chunk 判定
+      this.jsonHoldStart = holdStart;
+      if (holdStart > this.pushedLength) {
+        const out = text.slice(this.pushedLength, holdStart);
+        this.pushedLength = holdStart;
         return out;
       }
       return "";
@@ -1223,7 +1515,7 @@ export class StreamToolFilter {
     const chunk = text.slice(start, end + 1);
     if (/\{\s*"(?:tool_calls|tool_call|function_call)"\s*:/.test(chunk) || this.looksLikeJsonToolCall(chunk)) {
       this.jsonHoldStart = -1;
-      return this.captureAt(start);
+      return this.captureAt(holdStart);
     }
 
     // 不是工具调用：整段安全放行
@@ -1274,11 +1566,10 @@ export class StreamToolFilter {
 }
 
 /** 文本里是否包含工具调用痕迹（用于区分“空回复”和“工具通道不支持”） */
-/** 文本里是否包含工具调用痕迹（用于区分“空回复”和“工具通道不支持”） */
 export function looksLikeToolCall(input: string): boolean {
   const text = input || "";
   if (!text) return false;
-  if (TOOL_TAG_START_RE.test(text)) return true;
+  if (TOOL_MARKUP_START_RE.test(text)) return true;
   if (/[<\[【＜]\s*[\/／]?\s*调用工具/.test(text)) return true;
   return /[｜|]{2}\s*DSML|antml:(?:invoke|parameter)|"name"\s*:\s*"[A-Za-z_][\w.:-]*"[^}]*"arguments"/i.test(
     text
@@ -1327,9 +1618,17 @@ export function extractOpenAiSystemAndHistory(msgs: Array<Record<string, any>>):
         for (const c of calls) {
           if (c?.id && c?.function?.name) callNameById.set(String(c.id), String(c.function.name));
         }
-        text +=
-          "\n" +
-          calls.map((c: any) => `[调用工具 ${c?.function?.name || ""} 参数 ${c?.function?.arguments || "{}"}]`).join("\n");
+        const formattedCalls = calls.map((c: any) => {
+          const rawArgs = c?.function?.arguments || "{}";
+          let parsedArgs: any = rawArgs;
+          if (typeof rawArgs === "string") {
+            try {
+              parsedArgs = JSON.parse(rawArgs);
+            } catch {}
+          }
+          return { name: String(c?.function?.name || ""), arguments: parsedArgs };
+        });
+        text += "\n<tool_calls>" + JSON.stringify(formattedCalls) + "</tool_calls>";
       }
       if (text.trim()) history.push({ role: role as "user" | "assistant", content: text });
     } else if (role === "tool") {
@@ -1391,6 +1690,11 @@ export function trimHistoryForUpstream(
         const headLen = Math.floor(limit * 0.7);
         const tailLen = Math.max(200, limit - headLen);
         content = content.slice(0, headLen) + `\n…（此处省略 ${cut} 字符）\n` + content.slice(-tailLen);
+      } else if (m.role === "user") {
+        // 用户长消息同样保留头尾：真实提问几乎总在末尾，只砍头会把问题整段丢掉
+        const headLen = Math.floor(limit * 0.25);
+        const tailLen = Math.max(400, limit - headLen - 40);
+        content = content.slice(0, headLen) + `\n…（此处省略 ${cut} 字符）\n` + content.slice(-tailLen);
       } else {
         content = content.slice(0, limit) + `\n…（此处省略 ${cut} 字符）`;
       }
@@ -1434,64 +1738,74 @@ export function trimHistoryForUpstream(
 export function buildToolProtocol(tools: any[]): string {
   if (!Array.isArray(tools) || tools.length === 0) return "";
 
-  const compactSchema = (node: any, depth = 0): any => {
+  const compactSchema = (node: any, depth = 0, includeDesc = true): any => {
     if (!node || typeof node !== "object") return node;
-    if (Array.isArray(node)) return node.slice(0, 20).map((x) => compactSchema(x, depth + 1));
+    if (Array.isArray(node)) return node.slice(0, 20).map((x) => compactSchema(x, depth + 1, includeDesc));
     const out: Record<string, any> = {};
     if (node.type !== undefined) out.type = node.type;
     if (Array.isArray(node.enum)) out.enum = node.enum;
     if (Array.isArray(node.required)) out.required = node.required;
-    if (typeof node.description === "string" && node.description.trim()) {
+    if (includeDesc && typeof node.description === "string" && node.description.trim()) {
       out.description = node.description.trim().replace(/\s+/g, " ").slice(0, depth === 0 ? 120 : 80);
     }
     if (node.properties && typeof node.properties === "object" && depth < 4) {
       const props: Record<string, any> = {};
       for (const [k, v] of Object.entries(node.properties)) {
-        props[k] = compactSchema(v, depth + 1);
+        props[k] = compactSchema(v, depth + 1, includeDesc);
       }
       out.properties = props;
     }
     if (node.items && typeof node.items === "object" && depth < 4) {
-      out.items = compactSchema(node.items, depth + 1);
+      out.items = compactSchema(node.items, depth + 1, includeDesc);
     }
     return out;
   };
 
-  const specs = tools
-    .filter((t) => t && t.type === "function" && t.function && t.function.name)
-    .map((t) => {
-      const f = t.function;
-      const desc = String(f.description || "").replace(/\s+/g, " ").trim().slice(0, 220);
-      let params = "{}";
-      try {
-        params = JSON.stringify(compactSchema(f.parameters || {}));
-        if (params.length > 4000) params = params.slice(0, 4000);
-      } catch {
-        params = "{}";
-      }
-      return `- ${f.name}: ${desc}\n  parameters: ${params}`;
-    });
+  const renderSpecs = (includeParamDesc: boolean, descLimit: number) =>
+    tools
+      .filter((t) => t && t.type === "function" && t.function && t.function.name)
+      .map((t) => {
+        const f = t.function;
+        const desc = String(f.description || "").replace(/\s+/g, " ").trim().slice(0, descLimit);
+        let params = "{}";
+        try {
+          params = JSON.stringify(compactSchema(f.parameters || {}, 0, includeParamDesc));
+          if (params.length > 4800 && includeParamDesc) {
+            params = JSON.stringify(compactSchema(f.parameters || {}, 0, false));
+          }
+        } catch {
+          params = "{}";
+        }
+        return `- ${f.name}: ${desc}\n  parameters: ${params}`;
+      });
+
+  let specs = renderSpecs(true, 480);
   if (!specs.length) return "";
   let body = specs.join("\n");
-  if (body.length > 24000) body = body.slice(0, 24000) + "\n…（其余工具已省略）";
+  if (body.length > 32000) {
+    // 优先去掉参数描述以保住全部工具和完整 JSON schema，避免把参数切成残缺 JSON
+    specs = renderSpecs(false, 200);
+    body = specs.join("\n");
+    if (body.length > 32000) body = body.slice(0, 32000) + "\n…（其余工具已省略）";
+  }
   return [
     "",
     "## 工具通道（必须严格遵守）",
-    "你可以调用下面的工具。需要调用时，只用下面两种格式之一，不要加代码围栏、不要任何前后说明：",
-    '<tool_calls>[{"name":"工具名","arguments":{...}}]</tool_calls>',
-    "或者：",
-    '<tool_tool_calls><tool_invoke name="工具名"><parameter name="参数名">值</parameter></tool_invoke></tool_tool_calls>',
-    "不需要工具时正常用文字回答，不要输出上述块。一次可以返回多个调用。",
-    "注意：严格按照可用工具列表里声明的工具名与参数调用。每个调用必须写明工具名 name 与对应的参数结构；网关支持所有直接调用与 call_assistant_tool 包装调用。",
-    "选择工具的规则：凡是需要实时或本次事实的（天气、位置、汇率、网页内容、本机状态、文件内容与行号、版本号），必须实际调用对应工具取数据后再说，严禁在未调用工具前凭空捏造实时数据或使用预设模板。",
-    "执行修复/修改任务时：读取文件定位问题后，必须紧接着实际调用修改工具（如 file_tool 的 replace_in_file / write 或 shell）完成改动并验证，严禁只读文件后仅用文字回复修复方案或假装已修改。",
-    "涉及当前位置或天气时：必须先调用位置工具（如 ios-location 或 call_assistant_tool 传 tool_name='ios-location'）获取用户真实城市或坐标，再调用天气工具（如 ios-weather 或 call_assistant_tool 传 tool_name='ios-weather'）查询真实天气。",
+    "你可以调用下面的工具。需要调用工具时，只使用下面这一种 XML+JSON 格式，不要加代码围栏、不要混合 XML <parameter> 标签：",
+    '<tool_calls>[{"name":"工具名","arguments":{"参数名":"参数值"}}]</tool_calls>',
+    "硬性规则：",
+    '1. arguments 对象内必须直接平铺该工具 parameters.properties 中声明的字段（例如 shell 用 {"action":"exec","command":"...","intent":"..."}），严禁在 arguments 里面再嵌套一层 "arguments" 字段。',
+    "2. 一次可以在数组里返回多个调用。不需要调工具时才用纯文字回答；一旦需要读写文件、查资料、跑命令或执行任何步骤，必须立即输出 <tool_calls>...</tool_calls> 实际调用工具，严禁只用文字汇报计划/思路或假装已完成。",
+    "3. 严格按照可用工具列表里声明的工具名与必填字段（required）传参；网关支持所有直接调用与 call_assistant_tool 包装调用。",
+    "4. 凡是需要实时或本次事实的（天气、位置、汇率、网页内容、本机状态、文件内容与行号、版本号），必须实际调用对应工具取数据后再说，严禁凭空捏造。",
+    "5. 执行修复/修改任务时：读取文件定位问题后，必须紧接着实际调用修改工具（如 file_tool 的 replace_in_file / write 或 shell）完成改动并验证。",
+    "6. 涉及当前位置或天气时：必须先调用位置工具（如 ios-location 或 call_assistant_tool 传 tool_name='ios-location'），再调用天气工具（如 ios-weather 或 call_assistant_tool 传 tool_name='ios-weather'）。",
     "可用工具：",
     body,
   ].join("\n");
 }
 
-/** 把各类模型异构工具标记（DSML / antml / Gemini call / 任意分隔符变体）归一成标准 XML 标签 */
+/** 把各类模型异构工具标记（DSML / antml / Gemini call / 方括号 / function= / 任意分隔符变体）归一成标准 XML 标签 */
 export function normalizeToolMarkup(text: string): string {
   if (!text) return "";
   let s = text
@@ -1512,6 +1826,12 @@ export function normalizeToolMarkup(text: string): string {
       /(?:<\s*)?[｜|]{1,2}\s*DSML\s*[｜|]{1,2}\s*parameter\s+name=["']?([^"'｜|>\s]+)["']?[^>\n]*>?/gi,
       '<parameter name="$1">'
     )
+    // Llama/Qwen <function=name>...</function> 与 <parameter=k>...</parameter>
+    .replace(/<\s*function\s*=\s*["']?([A-Za-z_][\w.:-]*)["']?\s*>/gi, '<tool_invoke name="$1">')
+    .replace(/<\s*\/\s*function\s*>/gi, "</tool_invoke>")
+    .replace(/<\s*parameter\s*=\s*["']?([^"'>\s]+)["']?\s*>/gi, '<parameter name="$1">')
+    // 方括号标签 [tool_calls]...[/tool_calls] / [tool_call]...[/tool_call]
+    .replace(/\[\s*(\/)?\s*(tool[-_.: ]{0,2}(?:calls?|invoke)|function[-_.: ]{0,2}calls?)\s*\]/gi, "<$1$2>")
     // call:tool_name{...} 语法 (Gemini / 特殊模型)
     .replace(/<\s*call:([A-Za-z0-9_:-]+)\s*(\{[\s\S]*?\})\s*\/?>/gi, '<tool_invoke name="$1">$2</tool_invoke>');
 
@@ -1533,7 +1853,7 @@ export function normalizeToolMarkup(text: string): string {
   return s;
 }
 
-/** 双向对齐工具调用：在 call_assistant_tool 包装与直接调用间自动转换，对齐系统能力 */
+/** 双向对齐工具调用：解包/打包 + 大小写对齐 + 按声明 schema 拆掉多余 arguments 嵌套与补全必填字段 */
 export function alignToolCalls(
   calls: Array<{ name: string; arguments: string }>,
   declaredTools: any[]
@@ -1545,43 +1865,228 @@ export function alignToolCalls(
 
   const hasCallAssistantTool = declaredNames.some((d) => /^call_assistant_tool$/i.test(d));
 
-  return calls.map((c) => {
+  // 先拆掉模型错把外层容器名当工具名的情况：{"name":"tool_calls","arguments":{"name":"shell","arguments":{...}}}
+  const unwrappedCalls: Array<{ name: string; arguments: string }> = [];
+  for (const c of calls) {
+    let pushed = false;
+    if (
+      /^(tool_?calls?|function_?calls?|tool_?invoke)$/i.test(c.name) &&
+      !declaredNames.some((d) => d.toLowerCase() === c.name.toLowerCase())
+    ) {
+      const inner = tryParseJsonLenient(c.arguments);
+      const arr = Array.isArray(inner)
+        ? inner
+        : inner && Array.isArray(inner.tool_calls)
+        ? inner.tool_calls
+        : inner && typeof inner === "object" && typeof (inner.name ?? inner.tool ?? inner.function?.name) === "string"
+        ? [inner]
+        : null;
+      if (arr && arr.length) {
+        for (const item of arr) {
+          const nm = item?.name ?? item?.tool ?? item?.function?.name;
+          if (typeof nm === "string" && nm.trim()) {
+            const ag = item.arguments ?? item.parameters ?? item.input ?? item.args ?? item.function?.arguments ?? {};
+            unwrappedCalls.push({
+              name: nm.trim(),
+              arguments: typeof ag === "string" ? ag : JSON.stringify(ag ?? {}),
+            });
+            pushed = true;
+          }
+        }
+      }
+    }
+    if (!pushed) unwrappedCalls.push(c);
+  }
+
+  return unwrappedCalls.map((c) => {
     let name = c.name;
     let argsStr = c.arguments;
 
-    // A. 解包：如果模型吐出了 call_assistant_tool，但客户端声明了解包后的具体工具名（如 ios-location）
+    // A. 解包 / 规整：call_assistant_tool 若内层工具已在客户端声明则直接摊平；否则保留 call_assistant_tool 并规整其字段类型
     if (/^(call_assistant_tool|assistant_tool|use_tool)$/i.test(name)) {
-      try {
-        const a = JSON.parse(argsStr);
+      const a = tryParseJsonLenient(argsStr);
+      if (a && typeof a === "object" && !Array.isArray(a)) {
         const inner = a.tool_name ?? a.tool ?? a.name ?? a.toolName;
-        const innerArgs = a.tool_arguments ?? a.arguments ?? a.args ?? a.parameters ?? a.params ?? {};
+        const innerArgs = a.tool_arguments ?? a.arguments ?? a.args ?? a.parameters ?? a.params ?? a.input;
         if (typeof inner === "string" && inner) {
           if (!hasCallAssistantTool || declaredNames.some((d) => d.toLowerCase() === inner.toLowerCase())) {
             const hit = declaredNames.find((d) => d.toLowerCase() === inner.toLowerCase());
-            return {
-              name: hit || inner,
-              arguments: typeof innerArgs === "string" ? innerArgs : JSON.stringify(innerArgs ?? {}),
-            };
+            name = hit || inner;
+            argsStr = typeof innerArgs === "string" ? innerArgs : JSON.stringify(innerArgs ?? {});
+          } else {
+            // 保留 call_assistant_tool，但保证 tool_name / tool_arguments(STRING) / intent 严丝合缝
+            let resolvedInner = innerArgs;
+            if (resolvedInner === undefined) {
+              const extra: Record<string, any> = {};
+              const metaKeys = new Set(["tool_name", "tool", "name", "toolName", "tool_arguments", "arguments", "args", "parameters", "params", "input", "intent"]);
+              for (const [k, v] of Object.entries(a)) {
+                if (!metaKeys.has(k)) extra[k] = v;
+              }
+              resolvedInner = extra;
+            }
+            const strArgs = typeof resolvedInner === "string" ? resolvedInner : JSON.stringify(resolvedInner ?? {});
+            const catHit = declaredNames.find((d) => /^call_assistant_tool$/i.test(d)) || "call_assistant_tool";
+            name = catHit;
+            argsStr = JSON.stringify({
+              tool_name: inner,
+              tool_arguments: strArgs || "{}",
+              intent: typeof a.intent === "string" && a.intent.trim() ? a.intent : `调用系统工具 ${inner}`,
+            });
           }
         }
-      } catch {}
-    }
-
-    // B. 打包：如果模型直接输出了具体工具名（如 ios-location / ios-weather），但客户端只声明了 call_assistant_tool
-    if (hasCallAssistantTool && !declaredNames.some((d) => d.toLowerCase() === name.toLowerCase())) {
-      return {
-        name: "call_assistant_tool",
-        arguments: JSON.stringify({
-          tool_name: name,
-          tool_arguments: argsStr,
-          intent: `通过网关调用系统工具 ${name}`,
-        }),
-      };
+      }
     }
 
     // C. 大小写对齐
     const hit = declaredNames.find((d) => d.toLowerCase() === name.toLowerCase());
     if (hit) name = hit;
+
+    // 递归按 schema 节点矫正标量/JSON 字符串类型（大小写无关，兼容 STRING / BOOLEAN / INTEGER / ARRAY / OBJECT）
+    const coerceBySchema = (val: any, node: any, depth = 0): any => {
+      if (!node || typeof node !== "object" || depth > 5 || val === undefined || val === null) return val;
+      let t = "";
+      if (typeof node.type === "string") t = node.type.toLowerCase();
+      else if (Array.isArray(node.type)) {
+        const nonNull = node.type.find((x: any) => String(x).toLowerCase() !== "null");
+        t = nonNull ? String(nonNull).toLowerCase() : "";
+      } else if (Array.isArray(node.anyOf)) {
+        const nonNull = node.anyOf.find((x: any) => x && x.type && String(x.type).toLowerCase() !== "null");
+        t = nonNull ? String(nonNull.type).toLowerCase() : "";
+      }
+
+      if (t === "string") {
+        if (typeof val !== "string") return typeof val === "object" ? JSON.stringify(val) : String(val);
+        return val;
+      }
+      if (t === "boolean") {
+        if (typeof val === "string") {
+          const low = val.trim().toLowerCase();
+          if (low === "true") return true;
+          if (low === "false") return false;
+        }
+        return val;
+      }
+      if (t === "integer" || t === "number") {
+        if (typeof val === "string" && /^-?\d+(?:\.\d+)?$/.test(val.trim())) {
+          return Number(val.trim());
+        }
+        return val;
+      }
+      if (t === "array") {
+        let arr = val;
+        if (typeof arr === "string" && /^\s*\[/.test(arr)) {
+          const parsedArr = tryParseJsonLenient(arr);
+          if (Array.isArray(parsedArr)) arr = parsedArr;
+        }
+        if (Array.isArray(arr) && node.items) {
+          return arr.map((item) => coerceBySchema(item, node.items, depth + 1));
+        }
+        return arr;
+      }
+      if (t === "object") {
+        let objVal = val;
+        if (typeof objVal === "string" && /^\s*\{/.test(objVal)) {
+          const parsedObj = tryParseJsonLenient(objVal);
+          if (parsedObj && typeof parsedObj === "object" && !Array.isArray(parsedObj)) objVal = parsedObj;
+        }
+        if (objVal && typeof objVal === "object" && !Array.isArray(objVal) && node.properties) {
+          const nextObj: Record<string, any> = { ...objVal };
+          for (const [pk, pv] of Object.entries(node.properties)) {
+            if (Object.prototype.hasOwnProperty.call(nextObj, pk)) {
+              nextObj[pk] = coerceBySchema(nextObj[pk], pv, depth + 1);
+            }
+          }
+          return nextObj;
+        }
+        return objVal;
+      }
+      return val;
+    };
+
+    // D. Schema 对齐清洗：拆掉被模型错包两层的 {"arguments": {...}} / {"arguments": true}，补全 action/intent 并矫正字段类型
+    const toolDef = declaredTools.find(
+      (t) =>
+        t &&
+        t.type === "function" &&
+        t.function &&
+        t.function.name &&
+        String(t.function.name).toLowerCase() === name.toLowerCase()
+    );
+    const schemaProps = (toolDef?.function?.parameters?.properties || {}) as Record<string, any>;
+    const requiredProps: string[] = Array.isArray(toolDef?.function?.parameters?.required)
+      ? toolDef.function.parameters.required.map(String)
+      : [];
+    if (Object.keys(schemaProps).length > 0) {
+      let obj = tryParseJsonLenient(argsStr);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        const WRAPPER_KEYS = ["arguments", "args", "parameters", "params", "input"];
+        for (let depth = 0; depth < 2; depth++) {
+          let changed = false;
+          for (const wk of WRAPPER_KEYS) {
+            if (!Object.prototype.hasOwnProperty.call(obj, wk) || Object.prototype.hasOwnProperty.call(schemaProps, wk)) {
+              continue;
+            }
+            const innerVal = obj[wk];
+            delete obj[wk];
+            changed = true;
+            let innerObj: any = null;
+            if (innerVal && typeof innerVal === "object" && !Array.isArray(innerVal)) {
+              innerObj = innerVal;
+            } else if (typeof innerVal === "string" && /^\s*\{/.test(innerVal)) {
+              const parsedInner = tryParseJsonLenient(innerVal);
+              if (parsedInner && typeof parsedInner === "object" && !Array.isArray(parsedInner)) {
+                innerObj = parsedInner;
+              }
+            }
+            if (innerObj) {
+              for (const [k, v] of Object.entries(innerObj)) {
+                if (!Object.prototype.hasOwnProperty.call(obj, k)) {
+                  obj[k] = v;
+                }
+              }
+            }
+          }
+          if (!changed) break;
+        }
+
+        if (
+          Object.prototype.hasOwnProperty.call(schemaProps, "action") &&
+          Array.isArray(schemaProps.action?.enum) &&
+          schemaProps.action.enum.includes("exec") &&
+          typeof obj.command === "string" &&
+          !obj.action
+        ) {
+          obj.action = "exec";
+        }
+        if (requiredProps.includes("intent") && !obj.intent && Object.prototype.hasOwnProperty.call(schemaProps, "intent")) {
+          const hint = obj.command || obj.path || obj.pattern || obj.query || obj.url || name;
+          obj.intent = String(hint).slice(0, 80);
+        }
+        for (const [pk, pv] of Object.entries(schemaProps)) {
+          if (Object.prototype.hasOwnProperty.call(obj, pk)) {
+            obj[pk] = coerceBySchema(obj[pk], pv, 0);
+          }
+        }
+        argsStr = JSON.stringify(obj);
+      }
+    }
+
+    // B. 打包：如果模型直接输出了具体工具名（如 ios-location / ios-weather），但客户端只声明了 call_assistant_tool
+    if (hasCallAssistantTool && !declaredNames.some((d) => d.toLowerCase() === name.toLowerCase())) {
+      const parsedInner = tryParseJsonLenient(argsStr);
+      const innerIntent =
+        parsedInner && typeof parsedInner === "object" && typeof parsedInner.intent === "string" && parsedInner.intent.trim()
+          ? parsedInner.intent.trim()
+          : `通过网关调用系统工具 ${name}`;
+      return {
+        name: declaredNames.find((d) => /^call_assistant_tool$/i.test(d)) || "call_assistant_tool",
+        arguments: JSON.stringify({
+          tool_name: name,
+          tool_arguments: argsStr || "{}",
+          intent: innerIntent,
+        }),
+      };
+    }
 
     return { name, arguments: argsStr };
   });
@@ -1619,12 +2124,17 @@ export function parseToolCalls(
     const paramRe = /<\s*parameter\s+name=["']([^"']+)["'][^>]*>([\s\S]*?)<\s*\/\s*parameter\s*>/gi;
     let pm: RegExpExecArray | null;
     while ((pm = paramRe.exec(body)) !== null) args[pm[1]] = coerce(pm[2]);
-    if (!Object.keys(args).length) {
-      const t = body.replace(/<\s*\/?\s*(?:tool_)?calls\s*>/gi, "").trim();
-      if (t.startsWith("{")) {
-        try {
-          Object.assign(args, JSON.parse(t));
-        } catch {}
+    // 兼容模型把 JSON 对象和 <parameter> 混写在同一块内
+    const cleaned = body
+      .replace(/<\s*parameter\s+name=["'][^"']+["'][^>]*>[\s\S]*?<\s*\/\s*parameter\s*>/gi, "")
+      .replace(/<\s*\/?\s*(?:tool_)?calls\s*>/gi, "")
+      .trim();
+    const jsonStart = cleaned.indexOf("{");
+    const jsonEnd = cleaned.lastIndexOf("}");
+    if (jsonStart >= 0 && jsonEnd > jsonStart) {
+      const obj = tryParseJsonLenient(cleaned.slice(jsonStart, jsonEnd + 1));
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        return { ...obj, ...args };
       }
     }
     return args;
@@ -1634,19 +2144,15 @@ export function parseToolCalls(
   const normalizeArgs = (raw: string): string => {
     const t = (raw || "").trim();
     if (!t) return "{}";
-    try {
-      const o = JSON.parse(t);
-      if (o && typeof o === "object") return JSON.stringify(o);
-    } catch {}
+    const parsed = tryParseJsonLenient(t);
+    if (parsed && typeof parsed === "object") return JSON.stringify(parsed);
     if (/<parameter\b/i.test(t) || /^<\s*(?:command|argument)\b/i.test(t)) {
       const args = paramToArgs(t);
       if (Object.keys(args).length) return JSON.stringify(args);
     }
     const stripped = t.replace(/<[^>]*>/g, "").trim();
-    try {
-      const o = JSON.parse(stripped);
-      if (o && typeof o === "object") return JSON.stringify(o);
-    } catch {}
+    const parsedStripped = tryParseJsonLenient(stripped);
+    if (parsedStripped && typeof parsedStripped === "object") return JSON.stringify(parsedStripped);
     if (!stripped) return "{}";
     return JSON.stringify({ command: stripped });
   };
@@ -1677,7 +2183,40 @@ export function parseToolCalls(
 
   const finish = (): { calls: Call[]; rest: string } | null => {
     if (!calls.length) return null;
-    const normalized: Call[] = calls.map((c) => ({ name: c.name, arguments: normalizeArgs(c.arguments) }));
+    const declaredSet = new Set(
+      (Array.isArray(tools) ? tools : [])
+        .map((t) => String(t?.function?.name || "").toLowerCase())
+        .filter(Boolean)
+    );
+    const expanded: Call[] = [];
+    for (const c of calls) {
+      let didUnwrap = false;
+      if (/^(tool_?calls?|function_?calls?|tool_?invoke)$/i.test(c.name) && !declaredSet.has(c.name.toLowerCase())) {
+        const inner = tryParseJsonLenient(c.arguments);
+        const arr = Array.isArray(inner)
+          ? inner
+          : inner && Array.isArray(inner.tool_calls)
+          ? inner.tool_calls
+          : inner && typeof inner === "object" && typeof (inner.name ?? inner.tool ?? inner.function?.name) === "string"
+          ? [inner]
+          : null;
+        if (arr && arr.length) {
+          for (const item of arr) {
+            const nm = item?.name ?? item?.tool ?? item?.function?.name;
+            if (typeof nm === "string" && nm.trim()) {
+              const ag = item.arguments ?? item.parameters ?? item.input ?? item.args ?? item.function?.arguments ?? {};
+              expanded.push({
+                name: nm.trim(),
+                arguments: typeof ag === "string" ? ag : JSON.stringify(ag ?? {}),
+              });
+              didUnwrap = true;
+            }
+          }
+        }
+      }
+      if (!didUnwrap) expanded.push(c);
+    }
+    const normalized: Call[] = expanded.map((c) => ({ name: c.name, arguments: normalizeArgs(c.arguments) }));
     let rest = src;
     for (const [s, e] of spans.slice().sort((a, b) => b[0] - a[0])) {
       rest = rest.slice(0, s) + rest.slice(e);
@@ -1692,10 +2231,10 @@ export function parseToolCalls(
     const innerBody = inv[2].trim();
     let argsJson = "{}";
     if (innerBody.startsWith("{") && innerBody.endsWith("}")) {
-      try {
-        JSON.parse(innerBody);
-        argsJson = innerBody;
-      } catch {
+      const obj = tryParseJsonLenient(innerBody);
+      if (obj && typeof obj === "object") {
+        argsJson = JSON.stringify(obj);
+      } else {
         const args = paramToArgs(innerBody);
         argsJson = Object.keys(args).length ? JSON.stringify(args) : "{}";
       }
@@ -1729,15 +2268,15 @@ export function parseToolCalls(
       continue;
     }
     if (body.startsWith("{")) {
-      try {
-        const o = JSON.parse(body);
+      const o = tryParseJsonLenient(body);
+      if (o && typeof o === "object") {
         const name = o.name ?? o.tool ?? (o.function && o.function.name);
         const ag = o.arguments ?? o.parameters ?? o.input ?? (o.function && o.function.arguments);
         if (typeof name === "string") {
           calls.push({ name, arguments: typeof ag === "string" ? ag : JSON.stringify(ag ?? {}) });
           spans.push([tc.index, tc.index + tc[0].length]);
           continue;
-        } else if (o && typeof o === "object") {
+        } else {
           const inferred = inferName(o as any);
           if (inferred) {
             calls.push({ name: inferred, arguments: JSON.stringify(o) });
@@ -1745,7 +2284,7 @@ export function parseToolCalls(
             continue;
           }
         }
-      } catch {}
+      }
     }
   }
   if (calls.length) return finish();
@@ -1763,7 +2302,14 @@ export function parseToolCalls(
       if (!c || typeof c !== "object") continue;
       const name = c.name ?? c.tool ?? c.function?.name;
       if (typeof name !== "string" || !name.trim()) continue;
-      const rawArgs = c.arguments ?? c.parameters ?? c.input ?? c.args ?? c.function?.arguments ?? {};
+      let rawArgs = c.arguments ?? c.parameters ?? c.input ?? c.args ?? c.function?.arguments;
+      if (rawArgs === undefined) {
+        const flat: Record<string, any> = {};
+        for (const [k, kv] of Object.entries(c)) {
+          if (!["name", "tool", "type", "id", "index", "function"].includes(k)) flat[k] = kv;
+        }
+        rawArgs = flat;
+      }
       out.push({
         name: String(name).trim(),
         arguments: typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs ?? {}),
@@ -1772,74 +2318,31 @@ export function parseToolCalls(
     return out;
   };
 
-  const tryParseJsonLenient = (raw: string): any => {
-    const s = String(raw || "").trim();
-    if (!s) return null;
-    try {
-      return JSON.parse(s);
-    } catch {}
-    // 容错：模型在 replace_in_file / write 的多行字符串里常漏转义换行/制表符或带尾逗号
-    let out = "";
-    let inStr = false;
-    let esc = false;
-    for (let i = 0; i < s.length; i++) {
-      const ch = s[i];
-      if (inStr) {
-        if (esc) {
-          out += ch;
-          esc = false;
-          continue;
-        }
-        if (ch === "\\") {
-          out += ch;
-          esc = true;
-          continue;
-        }
-        if (ch === '"') {
-          inStr = false;
-          out += ch;
-          continue;
-        }
-        if (ch === "\n") { out += "\\n"; continue; }
-        if (ch === "\r") { out += "\\r"; continue; }
-        if (ch === "\t") { out += "\\t"; continue; }
-        out += ch;
-      } else {
-        if (ch === '"') inStr = true;
-        out += ch;
-      }
-    }
-    const noTrailing = out.replace(/,\s*([}\]])/g, "$1");
-    try {
-      return JSON.parse(noTrailing);
-    } catch {
-      return null;
-    }
-  };
-
-  // 先尝试贪婪匹配到最后一个 </tool_calls>（防止 edits/file_text 内含 </tool_calls> 截断），再按块遍历
-  const wrapCandidates: Array<{ index: number; len: number; inner: string }> = [];
+  // 先尝试贪婪匹配到最后一个 </tool_calls>（防止 edits/file_text 内含 </tool_calls> 截断），失败时再收集全部独立 <tool_calls> 块
   const greedyWrap = /<\s*tool_?(?:tool_)?\s?calls?\s*>([\s\S]*)<\s*\/\s*tool_?(?:tool_)?\s?calls?\s*>/i.exec(src);
   if (greedyWrap) {
-    wrapCandidates.push({ index: greedyWrap.index, len: greedyWrap[0].length, inner: greedyWrap[1] });
+    const gParsed = tryParseJsonLenient(greedyWrap[1]);
+    const gCalls = gParsed ? toCalls(gParsed) : [];
+    if (gCalls.length) {
+      spans.push([greedyWrap.index, greedyWrap.index + greedyWrap[0].length]);
+      calls.push(...gCalls);
+      return finish();
+    }
   }
   const multiWrapRe = /<\s*tool_?(?:tool_)?\s?calls?\s*>([\s\S]*?)<\s*\/\s*tool_?(?:tool_)?\s?calls?\s*>/gi;
   let wm: RegExpExecArray | null;
   while ((wm = multiWrapRe.exec(src)) !== null) {
-    wrapCandidates.push({ index: wm.index, len: wm[0].length, inner: wm[1] });
-  }
-  for (const cand of wrapCandidates) {
-    const parsed = tryParseJsonLenient(cand.inner);
+    const parsed = tryParseJsonLenient(wm[1]);
     const cs = parsed ? toCalls(parsed) : [];
     if (cs.length) {
-      spans.push([cand.index, cand.index + cand.len]);
+      spans.push([wm.index, wm.index + wm[0].length]);
       calls.push(...cs);
-      return finish();
     }
   }
+  if (calls.length) return finish();
 
-  // 遍历所有代码块围栏，避免正文里前面的 ```js 示例挡住后面的 ```json 工具调用
-  const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+  // 遍历所有代码块围栏，收集全部有效工具块（避免正文里前面的 ```js 示例挡住或只拿第一个块）
+  const fenceRe = /```(?:json|jsonc|json5|tool(?:_calls)?)?\s*([\s\S]*?)```/gi;
   let fm: RegExpExecArray | null;
   while ((fm = fenceRe.exec(src)) !== null) {
     const parsed = tryParseJsonLenient(fm[1]);
@@ -1847,54 +2350,94 @@ export function parseToolCalls(
     if (cs.length) {
       spans.push([fm.index, fm.index + fm[0].length]);
       calls.push(...cs);
-      return finish();
+    }
+  }
+  if (calls.length) return finish();
+
+  // C2) 未闭合 <tool_calls> / <tool_call> 但内部 JSON 已经完整（模型漏写闭合标签）
+  const unclosedWrap = /<\s*tool_?(?:tool_)?\s?calls?\s*>\s*([\[{][\s\S]*)$/i.exec(src);
+  if (unclosedWrap) {
+    const bodyText = unclosedWrap[1].trim();
+    const openC = bodyText[0];
+    const closeC = openC === "[" ? "]" : "}";
+    let d = 0;
+    let inS = false;
+    let es = false;
+    let endPos = -1;
+    for (let k = 0; k < bodyText.length; k++) {
+      const ch = bodyText[k];
+      if (inS) {
+        if (es) es = false;
+        else if (ch === "\\") es = true;
+        else if (ch === '"') inS = false;
+        continue;
+      }
+      if (ch === '"') inS = true;
+      else if (ch === openC) d++;
+      else if (ch === closeC) {
+        d--;
+        if (d === 0) {
+          endPos = k + 1;
+          break;
+        }
+      }
+    }
+    if (endPos > 0) {
+      const parsed = tryParseJsonLenient(bodyText.slice(0, endPos));
+      const cs = parsed ? toCalls(parsed) : [];
+      if (cs.length) {
+        spans.push([unclosedWrap.index, src.length]);
+        calls.push(...cs);
+        return finish();
+      }
     }
   }
 
-  // E) 降级格式：[调用工具 / <调用工具 shell 参数={...}]
-  const tagRe = /[<\[【＜]\s*调用工具\s+([A-Za-z_][\w.:-]*)\s+(?:参数|arguments|args)\s*=?\s*\{/gi;
-  let tm: RegExpExecArray | null;
-  while ((tm = tagRe.exec(src)) !== null) {
-    const startBrace = tm.index + tm[0].length - 1;
-    let depth = 0;
-    let inStr = false;
-    let esc = false;
-    let j = startBrace;
+  // F) OpenAI Harmony / to=functions.<name> {...}
+  const harmonyRe = /to=functions\.([A-Za-z_][\w.:-]*)[\s\S]{0,40}?(\{)/gi;
+  let hm: RegExpExecArray | null;
+  while ((hm = harmonyRe.exec(src)) !== null) {
+    const braceStart = hm.index + hm[0].length - 1;
+    let d = 0;
+    let inS = false;
+    let es = false;
+    let j = braceStart;
     for (; j < src.length; j++) {
       const ch = src[j];
-      if (inStr) {
-        if (esc) {
-          esc = false;
-          continue;
-        }
-        if (ch === "\\") {
-          esc = true;
-          continue;
-        }
-        if (ch === '"') inStr = false;
+      if (inS) {
+        if (es) es = false;
+        else if (ch === "\\") es = true;
+        else if (ch === '"') inS = false;
         continue;
       }
-      if (ch === '"') {
-        inStr = true;
-        continue;
-      }
-      if (ch === "{") depth++;
+      if (ch === '"') inS = true;
+      else if (ch === "{") d++;
       else if (ch === "}") {
-        depth--;
-        if (depth === 0) {
+        d--;
+        if (d === 0) {
           j++;
           break;
         }
       }
     }
-    if (depth !== 0) break;
-    calls.push({ name: tm[1], arguments: src.slice(startBrace, j) });
-    let end = j;
-    while (end < src.length && /[\s>\]】＞\/]/.test(src[end])) end++;
-    const closeTag = /^<\/\s*调用工具\s*>/i.exec(src.slice(end));
-    if (closeTag) end += closeTag[0].length;
-    spans.push([tm.index, end]);
-    tagRe.lastIndex = end;
+    if (d !== 0) break;
+    calls.push({ name: hm[1], arguments: src.slice(braceStart, j) });
+    spans.push([hm.index, j]);
+    harmonyRe.lastIndex = j;
+  }
+  if (calls.length) return finish();
+
+  // E) 降级格式：[调用工具 name 参数={...}] / [调用工具 name k="v" arr=[...]] / <调用工具 ...>
+  const cnRe = /[<\[【＜]\s*调用工具(?=$|[\s>\]】＞\/])/gi;
+  let tm: RegExpExecArray | null;
+  while ((tm = cnRe.exec(src)) !== null) {
+    const scanned = scanChineseToolBlock(src, tm.index);
+    if (!scanned) continue;
+    if (scanned.closed && scanned.name && scanned.rawArgs !== null) {
+      calls.push({ name: scanned.name, arguments: scanned.rawArgs });
+      spans.push([scanned.start, scanned.end]);
+    }
+    cnRe.lastIndex = Math.max(tm.index + 1, scanned.end);
   }
   if (calls.length) return finish();
 
@@ -6029,6 +6572,112 @@ export async function handleApiRoute(req: HttpRequest, port: number): Promise<Ht
     };
     store.saveProxyState(proxyState);
 
+    // 16.0 Assistant 直连模式下的 Anthropic /v1/messages 协议兼容（5190 同样支持 Claude 客户端）
+    if (proxyState.upstreamMode === "assistant" && protocol === "anthropic") {
+      const openaiBody = anthropicToOpenAI(modifiedBody);
+      const anthModel = String((body as any)?.model || openaiBody.model || "hanshuang-armor");
+      const wantStream = (body as any)?.stream === true;
+      if (wantStream) {
+        const conv = new AnthropicSseConverter(anthModel);
+        const sseParts: string[] = [];
+        await handleStreamChatCompletions(
+          openaiBody,
+          (chunk) => {
+            if (typeof chunk === "string" && chunk.startsWith(":")) return;
+            const out = conv.onChunk(chunk);
+            if (out) sseParts.push(out);
+          },
+          () => {},
+          port
+        );
+        const tail = conv.onEnd();
+        if (tail) sseParts.push(tail);
+        return HttpResponse.raw(200, "OK", {
+          headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Hanshuang-Buffered-Stream": "1",
+            "Access-Control-Allow-Origin": "*",
+          },
+          body: Data.fromRawString(sseParts.join(""), "utf-8") ?? Data.fromRawString("", "utf-8")!,
+        });
+      }
+
+      let text = "";
+      let thinking = "";
+      let stopReason = "end_turn";
+      let inTok = 0;
+      let outTok = 0;
+      const anthToolCalls: any[] = [];
+      let errorObj: any = null;
+      await handleStreamChatCompletions(
+        openaiBody,
+        (chunk) => {
+          for (const line of String(chunk).split("\n")) {
+            if (!line.startsWith("data: ")) continue;
+            const raw = line.slice(6).trim();
+            if (!raw || raw === "[DONE]") continue;
+            try {
+              const obj = JSON.parse(raw);
+              if (obj?.error) errorObj = obj.error;
+              if (obj?.usage) {
+                inTok = Number(obj.usage.prompt_tokens) || inTok;
+                outTok = Number(obj.usage.completion_tokens) || outTok;
+              }
+              const ch = obj?.choices?.[0];
+              if (!ch) continue;
+              const d = ch.delta || {};
+              if (typeof d.reasoning_content === "string") thinking += d.reasoning_content;
+              if (typeof d.content === "string") text += d.content;
+              if (Array.isArray(d.tool_calls)) {
+                for (const tc of d.tool_calls) {
+                  const idx = Number(tc?.index ?? 0);
+                  if (!anthToolCalls[idx]) {
+                    anthToolCalls[idx] = { id: tc?.id || `toolu_${Date.now().toString(36)}${idx}`, name: "", args: "" };
+                  }
+                  if (tc?.function?.name) anthToolCalls[idx].name = tc.function.name;
+                  if (typeof tc?.function?.arguments === "string") anthToolCalls[idx].args += tc.function.arguments;
+                }
+              }
+              if (ch.finish_reason === "tool_calls") stopReason = "tool_use";
+              else if (ch.finish_reason === "length") stopReason = "max_tokens";
+              else if (ch.finish_reason) stopReason = "end_turn";
+            } catch {}
+          }
+        },
+        () => {},
+        port
+      );
+      if (errorObj) {
+        return jsonResponse({ type: "error", error: errorObj }, 502);
+      }
+      const contentBlocks: any[] = [];
+      if (thinking) contentBlocks.push({ type: "thinking", thinking });
+      if (text) contentBlocks.push({ type: "text", text });
+      for (const tc of anthToolCalls) {
+        if (!tc || !tc.name) continue;
+        let input: any = {};
+        try {
+          input = tc.args ? JSON.parse(tc.args) : {};
+        } catch {
+          input = { raw: tc.args };
+        }
+        contentBlocks.push({ type: "tool_use", id: tc.id, name: tc.name, input });
+        stopReason = "tool_use";
+      }
+      return jsonResponse({
+        id: `msg_${Date.now().toString(36)}`,
+        type: "message",
+        role: "assistant",
+        model: anthModel,
+        content: contentBlocks,
+        stop_reason: stopReason,
+        stop_sequence: null,
+        usage: { input_tokens: inTok, output_tokens: outTok },
+      });
+    }
+
     // 16.1 Assistant 直连模式（2026-11-20）：不依赖上游密钥，直接用 App 自带模型承载对话，
     // 并对输出做判拒 + 跨轮纠正。App 对话选中【寒霜破甲网关】时走这里。
     if (proxyState.upstreamMode === "assistant" && protocol === "openai_chat") {
@@ -6176,10 +6825,14 @@ export async function handleApiRoute(req: HttpRequest, port: number): Promise<Ht
 
       // 主引擎被上游过滤拦截、或静默返回空内容时，按引擎池顺序逐个换引擎重跑（可在管理页或 card-proxy.json 关闭）
       let fallbackEngine: string | null = null;
+      let activeProviderId = sel.providerID;
+      let activeModelId = effModelId;
       const poolCfg = readEnginePoolConfig();
       const autoFallbackEnabled = proxyState.autoFallback !== false && poolCfg.autoFallback;
       const needNonStreamFallback =
-        stillRefused || (failureText === null && !finalText.trim() && !toolCalls);
+        stillRefused ||
+        (failureType !== "tool_calls_not_supported" &&
+          (failureText !== null || (!finalText.trim() && !toolCalls)));
       if (needNonStreamFallback && !forceNoFallback && autoFallbackEnabled) {
         const candidates = providers
           .filter((p) => p.enabled && p.providerId !== primary?.providerId)
@@ -6212,6 +6865,8 @@ export async function handleApiRoute(req: HttpRequest, port: number): Promise<Ht
             failureText = null;
             corrected = true;
             fallbackEngine = `${alt.providerName}/${alt.modelId}`;
+            activeProviderId = alt.providerId;
+            activeModelId = alt.modelId;
             rounds += 1;
             break;
           }
@@ -6223,6 +6878,8 @@ export async function handleApiRoute(req: HttpRequest, port: number): Promise<Ht
             failureText = null;
             corrected = true;
             fallbackEngine = `${alt.providerName}/${alt.modelId}`;
+            activeProviderId = alt.providerId;
+            activeModelId = alt.modelId;
             rounds += 1;
             break;
           }
@@ -6249,28 +6906,46 @@ export async function handleApiRoute(req: HttpRequest, port: number): Promise<Ht
         store.saveProxyState(proxyAfter);
       }
 
-      if (failureType === "tool_calls_not_supported") {
-        // 自修：多给一次机会，逼模型用唯一能解析的最简格式重说
-        const repairSystem =
-          safeSystem +
-          "\n\n【工具调用格式】你上一次的输出无法被解析。需要调工具时，只输出下面这一个块，前后不要任何文字：\n" +
-          '<tool_calls>\n{"name":"工具名","arguments":{...}}\n</tool_calls>\n' +
-          "不需要工具时直接用中文回答。\n" +
-          toolSpec;
+      const requiredToolName =
+        toolChoice && typeof toolChoice === "object" && (toolChoice as any).function?.name
+          ? String((toolChoice as any).function.name)
+          : "";
+      const toolChoiceForcesCall =
+        toolsEnabled && Array.isArray(body.tools) && body.tools.length > 0 && (toolChoice === "required" || !!requiredToolName);
+
+      if (
+        !toolCalls &&
+        !stillRefused &&
+        failureText === null &&
+        (TOOL_TAG_START_RE.test(finalText) || looksLikeToolCall(finalText) || toolChoiceForcesCall)
+      ) {
+        const preRepairRest = stripToolEnvelope(finalText);
+        const repairMsg =
+          TOOL_TAG_START_RE.test(finalText) || looksLikeToolCall(finalText)
+            ? '你刚才输出的工具调用块未闭合或 JSON 格式有误，无法被网关解析执行。请紧接着只输出完整、合法的 <tool_calls>[{"name":"工具名","arguments":{...}}]</tool_calls> 块完成调用，不要输出代码围栏、不要重复正文。'
+            : requiredToolName
+            ? `本轮 tool_choice 指定必须调用工具 ${requiredToolName}。请立刻只输出完整、合法的 <tool_calls>[{"name":"${requiredToolName}","arguments":{...}}]</tool_calls> 块，不要只用文字回复。`
+            : '本轮 tool_choice="required" 要求必须调用至少一个工具。请立刻只输出完整、合法的 <tool_calls>[{"name":"工具名","arguments":{...}}]</tool_calls> 块，不要只用文字回复。';
         const repair = await runAssistantTurn({
-          systemPrompt: withReasoningDiscipline(repairSystem),
-          messages: safeHistory,
-          providerID: sel.providerID,
-          modelId: effModelId,
+          systemPrompt: withReasoningDiscipline(safeSystem + toolSpec),
+          messages: [
+            ...safeHistory,
+            ...(finalText.trim() ? [{ role: "assistant" as const, content: finalText.slice(-2000) }] : []),
+            { role: "user" as const, content: repairMsg },
+          ],
+          providerID: activeProviderId,
+          modelId: activeModelId,
         });
         if (repair.ok && repair.text) {
           const p2 = parseToolCalls(repair.text, Array.isArray(body.tools) ? body.tools : undefined);
-          if (p2) {
+          if (p2 && p2.calls.length > 0) {
             toolCalls = p2.calls;
-            finalText = p2.rest;
+            finalText = p2.rest || preRepairRest;
             failureText = null;
             failureType = null;
-          } else if (repair.text.trim() && !looksLikeToolCall(repair.text)) {
+            corrected = true;
+            rounds += 1;
+          } else if (repair.text.trim() && !looksLikeToolCall(repair.text) && !toolChoiceForcesCall) {
             finalText = repair.text;
             failureText = null;
             failureType = null;
@@ -6278,17 +6953,8 @@ export async function handleApiRoute(req: HttpRequest, port: number): Promise<Ht
         }
       }
 
-      if (failureType === "tool_calls_not_supported") {
-        return jsonResponse(
-          {
-            error: {
-              type: "tool_calls_not_supported",
-              message: failureText,
-              hint: "需要工具（读写文件/跑命令）时请直接用对应 Provider；或改用 /v1/messages 代理模式。",
-            },
-          },
-          400
-        );
+      if (!toolCalls && !stillRefused && (TOOL_TAG_START_RE.test(finalText) || looksLikeToolCall(finalText))) {
+        sawNamelessTool = true;
       }
 
       // 双向自适应对齐：模型输出具体工具名 <-> call_assistant_tool 自动对齐
@@ -6302,7 +6968,7 @@ export async function handleApiRoute(req: HttpRequest, port: number): Promise<Ht
       finalText = stripToolEnvelope(finalText);
 
       if (!finalText.trim() && !toolCalls && sawNamelessTool) {
-        finalText = "（模型输出了一个不带工具名的调用块，网关已丢弃并拒绝执行。请重发一次问题。）";
+        finalText = "（模型输出了一个无法解析的工具调用块，网关已丢弃并拒绝执行。请重发一次问题。）";
       }
 
       if (failureText !== null || (!finalText.trim() && !toolCalls)) {        return jsonResponse(
@@ -6898,6 +7564,8 @@ export async function handleStreamChatCompletions(
   let stillRefused = false;
   let outJudge: Judgement | null = null;
   let fallbackEngine: string | null = null;
+  let activeProviderId = sel.providerID;
+  let activeModelId = effModelId;
   let failureText: string | null = null;
   let lastText = "";
   let finalText = "";
@@ -6982,8 +7650,8 @@ export async function handleStreamChatCompletions(
     return /^(?:已经说完|已说完|说完了|无须补充|无需补充|不需要补充|没有补充|不需要|已完成|已写完|没有被截断|没有截断|未截断|已全部说完|已全部输出|内容完整|空|无|none|n\/a|ok)$/i.test(s);
   };
 
-  // 上游零产出或未推送任何字符就断了：静默补一次，不让用户手动重发
-  if (!pushedAny && !stillRefused && failureText === null && safeHistory.length > 0 && !isAborted?.()) {
+  // 上游真正零产出（无推送且无任何文本）才重跑；纯 <tool_calls> 虽未推送正文但 finalText 非空，严禁误判为断流
+  if (!pushedAny && !finalText.trim() && !stillRefused && failureText === null && safeHistory.length > 0 && !isAborted?.()) {
     const cont = await runStreamTurn({
       systemPrompt: buildSystem(effModelId, 0),
       messages: [
@@ -7135,6 +7803,8 @@ export async function handleStreamChatCompletions(
         lastInterrupted = !!altTurn.interrupted;
         corrected = true;
         fallbackEngine = `${alt.providerName}/${alt.modelId}`;
+        activeProviderId = alt.providerId;
+        activeModelId = alt.modelId;
         rounds += 1;
         recordRequestLog({ kind: "res", finish: "engine_fallback", engine: fallbackEngine, added: altTurn.text.length });
         break;
@@ -7190,37 +7860,52 @@ export async function handleStreamChatCompletions(
     }
   } catch {}
 
-  // 5. 工具调用（若发现未闭合/损坏的工具块，先静默补一轮修复，避免直接退化成“只有文字回复”）
+  // 5. 工具调用（若发现未闭合/损坏的工具块，或 tool_choice 强制要求调工具却只输出文字，先静默补一轮修复）
   let parsedTools = !stillRefused
     ? parseToolCalls(finalText, Array.isArray(body.tools) ? body.tools : undefined)
     : null;
+  const requiredToolNameStream =
+    toolChoice && typeof toolChoice === "object" && (toolChoice as any).function?.name
+      ? String((toolChoice as any).function.name)
+      : "";
+  const toolChoiceForcesStream =
+    toolsEnabled &&
+    Array.isArray(body.tools) &&
+    body.tools.length > 0 &&
+    (toolChoice === "required" || !!requiredToolNameStream);
   if (
     !parsedTools &&
     !stillRefused &&
     failureText === null &&
-    (TOOL_TAG_START_RE.test(finalText) || looksLikeToolCall(finalText)) &&
+    (TOOL_TAG_START_RE.test(finalText) || looksLikeToolCall(finalText) || (!pushedAny && toolChoiceForcesStream)) &&
     !isAborted?.()
   ) {
+    const preRepairRest = !pushedAny ? stripToolEnvelope(finalText) : "";
+    const repairPrompt =
+      TOOL_TAG_START_RE.test(finalText) || looksLikeToolCall(finalText)
+        ? '你刚才输出的工具调用块未闭合或 JSON 格式有误，无法被网关解析执行。请紧接着只输出完整、合法的 <tool_calls>[{"name":"工具名","arguments":{...}}]</tool_calls> 块完成调用，不要输出代码围栏、不要重复正文。'
+        : requiredToolNameStream
+        ? `本轮 tool_choice 指定必须调用工具 ${requiredToolNameStream}。请立刻只输出完整、合法的 <tool_calls>[{"name":"${requiredToolNameStream}","arguments":{...}}]</tool_calls> 块，不要只用文字回复。`
+        : '本轮 tool_choice="required" 要求必须调用至少一个工具。请立刻只输出完整、合法的 <tool_calls>[{"name":"工具名","arguments":{...}}]</tool_calls> 块，不要只用文字回复。';
     const repairTurn = await runStreamTurn({
-      systemPrompt: buildSystem(effModelId, 0),
+      systemPrompt: buildSystem(activeModelId, 0),
       messages: [
         ...safeHistory,
-        { role: "assistant" as const, content: finalText.slice(-2000) },
+        ...(finalText.trim() ? [{ role: "assistant" as const, content: finalText.slice(-2000) }] : []),
         {
           role: "user" as const,
-          content:
-            '你刚才输出的工具调用块未闭合或 JSON 格式有误，无法被网关解析执行。请紧接着只输出完整、合法的 <tool_calls>[{"name":"工具名","arguments":{...}}]</tool_calls> 块完成调用，不要输出代码围栏、不要重复正文。',
+          content: repairPrompt,
         },
       ],
-      providerID: sel.providerID,
-      modelId: effModelId,
+      providerID: activeProviderId,
+      modelId: activeModelId,
       withReasoning: false,
       bufferOutput: true,
     });
     if (repairTurn.ok && !repairTurn.blocked && repairTurn.text.trim()) {
       const pRepaired = parseToolCalls(repairTurn.text, Array.isArray(body.tools) ? body.tools : undefined);
       if (pRepaired && pRepaired.calls.length > 0) {
-        parsedTools = pRepaired;
+        parsedTools = !pRepaired.rest && preRepairRest ? { calls: pRepaired.calls, rest: preRepairRest } : pRepaired;
         finalText = repairTurn.text;
         corrected = true;
         rounds += 1;
@@ -7229,7 +7914,9 @@ export async function handleStreamChatCompletions(
     }
   }
   let sawNamelessTool = false;
-  if (!parsedTools && !stillRefused && TOOL_TAG_START_RE.test(finalText)) sawNamelessTool = true;
+  if (!parsedTools && !stillRefused && (TOOL_TAG_START_RE.test(finalText) || looksLikeToolCall(finalText))) {
+    sawNamelessTool = true;
+  }
 
   if (parsedTools && parsedTools.calls.length > 0) {
     const aligned = alignToolCalls(parsedTools.calls, Array.isArray(body.tools) ? body.tools : []);
@@ -7258,15 +7945,18 @@ export async function handleStreamChatCompletions(
     recordRequestLog({
       kind: "res",
       finish: "tool_calls",
-      names: parsedTools.calls.map((c) => c.name),
-      args: parsedTools.calls.map((c) => c.arguments.slice(0, 160)),
+      names: aligned.map((c) => c.name),
+      args: aligned.map((c) => c.arguments.slice(0, 160)),
     });
   } else {
     if (!pushedAny) {
-      const fallbackText = finalText.trim()
-        ? stripToolEnvelope(finalText)
+      const strippedFallback = finalText.trim() ? stripToolEnvelope(finalText) : "";
+      const fallbackText = strippedFallback
+        ? sawNamelessTool
+          ? `${strippedFallback}\n\n（注：模型输出的工具调用块格式异常或未闭合，网关补救后仍未能解析，请重试本步操作。）`
+          : strippedFallback
         : sawNamelessTool
-          ? "（模型输出了一个不带工具名的调用块，网关已丢弃并拒绝执行。请重发一次问题。）"
+          ? "（模型输出了一个无法解析的工具调用块，网关已丢弃并拒绝执行。请重发一次问题。）"
           : "";
       if (fallbackText) {
         safeWriteChunk(mkChunk({ content: fallbackText }, null));

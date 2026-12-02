@@ -20,7 +20,7 @@ declare const fetch: any;
 /* ------------------------------------------------------------------ */
 
 /** Anthropic 请求 → OpenAI chat 请求（system / 消息 / 工具全部拍平） */
-function anthropicToOpenAI(body: any): any {
+export function anthropicToOpenAI(body: any): any {
   const rawMsgs: any[] = [];
 
   const sys = body?.system;
@@ -50,8 +50,8 @@ function anthropicToOpenAI(body: any): any {
       if ((p.type === "text" || p.type === "input_text") && typeof p.text === "string") {
         text += p.text;
       } else if (p.type === "tool_use") {
-        // 助手运行时只吃文本：工具调用写成文字，交给上层 parseToolCalls 解析
-        text += "\n[调用工具 " + String(p.name || "") + " 参数 " + JSON.stringify(p.input ?? {}) + "]";
+        // 助手运行时只吃文本：与 buildToolProtocol 保持同一格式，避免模型在多轮后模仿降级标记
+        text += "\n<tool_calls>" + JSON.stringify([{ name: String(p.name || ""), arguments: p.input ?? {} }]) + "</tool_calls>";
       } else if (p.type === "tool_result") {
         const c = p.content;
         let t = "";
@@ -111,6 +111,7 @@ function anthropicToOpenAI(body: any): any {
   const tc = body?.tool_choice;
   if (tc && typeof tc === "object") {
     if (tc.type === "auto") out.tool_choice = "auto";
+    else if (tc.type === "none") out.tool_choice = "none";
     else if (tc.type === "any") out.tool_choice = "required";
     else if (tc.type === "tool" && tc.name) {
       out.tool_choice = { type: "function", function: { name: String(tc.name) } };
@@ -128,7 +129,7 @@ const ANTH_STOP_MAP: Record<string, string> = {
 };
 
 /** OpenAI 流片段 → Anthropic SSE 事件（thinking / text / tool_use 三种块） */
-class AnthropicSseConverter {
+export class AnthropicSseConverter {
   private pending = "";
   private started = false;
   private thinkIndex = -1;
@@ -296,9 +297,12 @@ class AnthropicSseConverter {
 
   public onEnd(): string {
     if (this.ended) return "";
+    const flushTail = this.pending.trim() ? this.onChunk("\n") : "";
+    this.pending = "";
     this.ended = true;
-    if (this.hasError && !this.started) return "";
+    if (this.hasError && !this.started) return flushTail;
     const out: string[] = [];
+    if (flushTail) out.push(flushTail);
 
     if (!this.started) {
       this.started = true;

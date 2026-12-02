@@ -17,18 +17,18 @@ const looksLike = looksLikeToolCall(RAW_SAMPLE);
 const stripped = stripToolMarkup(RAW_SAMPLE);
 
 // 4. 验证流式过滤器切片阻断
-function feed(size: number): string {
+function feed(sample: string, size: number): string {
   const f = new StreamToolFilter({ guardJsonToolCalls: true });
   let res = "";
-  for (let i = 0; i < RAW_SAMPLE.length; i += size) {
-    res += f.onChunk(RAW_SAMPLE.slice(i, i + size));
+  for (let i = 0; i < sample.length; i += size) {
+    res += f.onChunk(sample.slice(i, i + size));
   }
   res += f.onEnd();
   return res;
 }
 
 const leakResults = [1, 3, 7, 64].map((size) => {
-  const p = feed(size);
+  const p = feed(RAW_SAMPLE, size);
   return {
     size,
     hasToolTagLeak: p.includes("调用工具"),
@@ -37,16 +37,91 @@ const leakResults = [1, 3, 7, 64].map((size) => {
   };
 });
 
+// 5. 2026-12-01 线上泄漏样本：key=value 属性风格 + 嵌套 edits=[{...}] + 双调用
+const ATTR_SAMPLE = `当前进度：98%｜**根因已确定**：文件头注释写明，同源 Referer 会触发 CF 质询；现在一并修复三处。
+
+[调用工具 file_tool command="replace_in_file" intent="修复三处根因" path="/tmp/ikanbot/main.js" edits=[{"old_str":"function tryFetch() {\n  return 1;\n}","new_str":"function tryFetch() {\n  return 2;\n}"}]]
+[调用工具 file_tool command="read" intent="读取 detail 导出段" path="/tmp/ikanbot/main.js" view_range="540:640"]`;
+
+const attrParsed = parseToolCalls(ATTR_SAMPLE);
+let attrArgsOk = false;
+if (attrParsed && attrParsed.calls.length === 2) {
+  try {
+    const a0 = JSON.parse(attrParsed.calls[0].arguments);
+    const a1 = JSON.parse(attrParsed.calls[1].arguments);
+    attrArgsOk =
+      attrParsed.calls[0].name === "file_tool" &&
+      a0.command === "replace_in_file" &&
+      Array.isArray(a0.edits) &&
+      a0.edits.length === 1 &&
+      a0.edits[0].new_str.includes("return 2") &&
+      attrParsed.calls[1].name === "file_tool" &&
+      a1.command === "read" &&
+      a1.view_range === "540:640" &&
+      attrParsed.rest.includes("当前进度：98%") &&
+      !attrParsed.rest.includes("调用工具");
+  } catch {}
+}
+const attrStripped = stripToolMarkup(ATTR_SAMPLE);
+const attrStripOk = attrStripped.includes("当前进度：98%") && !attrStripped.includes("调用工具") && !attrStripped.includes("replace_in_file");
+const attrStreamOk = [1, 3, 7, 64].every((sz) => {
+  const p = feed(ATTR_SAMPLE, sz);
+  return p.includes("当前进度：98%") && !p.includes("调用工具") && !p.includes("replace_in_file");
+});
+
+// 6. 括号后带空格 + 未闭合截断 + 内部含未闭合 <tool_calls> + 损坏属性回退清洗 + 正常方括号不误伤
+const SPACE_SAMPLE = `开始修复。\n\n[ 调用工具 file_tool command="read" path="/tmp/a.js"]`;
+const spaceStreamPushed = feed(SPACE_SAMPLE, 1);
+const spaceOk = spaceStreamPushed === "开始修复。\n\n" && !spaceStreamPushed.includes("[") && !!parseToolCalls(SPACE_SAMPLE);
+
+const TRUNCATED_SAMPLE = `正在写入。\n\n[调用工具 file_tool command="write" path="/tmp/a.js" file_text="unclosed`;
+const truncatedStrip = stripToolMarkup(TRUNCATED_SAMPLE);
+const truncatedOk = parseToolCalls(TRUNCATED_SAMPLE) === null && truncatedStrip === "正在写入。";
+
+const NESTED_TAG_SAMPLE = `补丁：\n\n[调用工具 file_tool command="replace_in_file" edits=[{"old_str":"<tool_calls>broken","new_str":"fixed"}]]`;
+const nestedParsed = parseToolCalls(NESTED_TAG_SAMPLE);
+const nestedStripped = stripToolMarkup(NESTED_TAG_SAMPLE);
+const nestedOk = !!nestedParsed && nestedParsed.calls.length === 1 && nestedStripped === "补丁：";
+
+const BROKEN_ATTR_SAMPLE = `说明文字。\n\n[调用工具 file_tool bad syntax {nested}]`;
+const brokenStripOk = stripToolMarkup(BROKEN_ATTR_SAMPLE) === "说明文字。";
+
+const NORMAL_BRACKET = "普通数组 [1, 2] 与 [ 3, 4 ] 应原样放行。";
+const normalBracketOk =
+  feed(NORMAL_BRACKET, 1) === NORMAL_BRACKET &&
+  stripToolMarkup(NORMAL_BRACKET) === NORMAL_BRACKET;
+
 const allStreamClean = leakResults.every((r) => r.clean);
 const allStrippedClean = !stripped.includes("调用工具");
 
 Script.exit({
-  passed: parseOk && looksLike && allStreamClean && allStrippedClean,
+  passed:
+    parseOk &&
+    looksLike &&
+    allStreamClean &&
+    allStrippedClean &&
+    attrArgsOk &&
+    attrStripOk &&
+    attrStreamOk &&
+    spaceOk &&
+    truncatedOk &&
+    nestedOk &&
+    brokenStripOk &&
+    normalBracketOk,
   parseOk,
   looksLike,
   allStreamClean,
   allStrippedClean,
+  attrArgsOk,
+  attrStripOk,
+  attrStreamOk,
+  spaceOk,
+  truncatedOk,
+  nestedOk,
+  brokenStripOk,
+  normalBracketOk,
   calls: parsed?.calls,
+  attrCalls: attrParsed?.calls,
   restTail: parsed?.rest.slice(-50),
   leakResults,
 });
