@@ -23,6 +23,12 @@
 
 ## 更新日志
 
+### v1.0.4
+- **根治详情页偶发白屏**：将 `ExploreView` 与 `SearchView` 的详情跳转由 `LazyVGrid` 内嵌 `<NavigationLink destination={...}>` 替换为 `ScrollView` 上单一稳定的受控 `navigationDestination`，彻底避免懒加载网格回收或重渲染时丢失目标视图导致的白屏；
+- **诊断日志订阅隔离**：`appStore` 拆分独立的 `subscribeDiagnostics()`（仅 `SettingsView` 监听），封面报错或代理警告不再触发发现页、追剧页、历史页整页重渲染；
+- **详情页封面与分集加固**：`DetailView` 封面补齐 `resizable`、`aspectRatio(fill)`、`clipped` 与加载占位图，分集列表改用 `${absIdx}_${ch.id}` 防止重键冲突；
+- **高清加密封面兼容提升**：`streamProxy` 封面代理上限提升至 `8 MB`（内存缓存保留 `≤ 2 MB` 条目以控内存）、上游超时升至 `20s`，并补充 `qnlycc.cn`、`lkkwip.cn` 加密图床域名（修复黄果 AI / 黄果旧版等高分辨率加密封面加载失败）。
+
 ### v1.0.3
 - **播放器退出进度保存与重试缓存修复**：修复切集/自动连播后关闭播放器时因旧闭包捕获导致将进度写回初始集的 Bug；普通「重试」自动清空过期选线缓存并重新向站源取流；
 - **全页面异步竞态防护**：`ExploreView`、`DetailView`、`SearchView` 统一接入请求序号，防止快速切源/切分类/搜索联想词晚归覆盖当前界面，搜索页明确区分「未搜索」与「无结果」；

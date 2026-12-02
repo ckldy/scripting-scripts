@@ -45,6 +45,7 @@ export class AppStore {
   webdav: WebDavConfig = { ...DEFAULT_WEBDAV }
   diagnostics: DiagnosticEntry[] = []
   private listeners = new Set<() => void>()
+  private diagnosticListeners = new Set<() => void>()
   private autoSyncTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor() {
@@ -86,8 +87,23 @@ export class AppStore {
     }
   }
 
+  subscribeDiagnostics(fn: () => void): () => void {
+    this.diagnosticListeners.add(fn)
+    return () => {
+      this.diagnosticListeners.delete(fn)
+    }
+  }
+
   private emit(): void {
     for (const fn of this.listeners) {
+      try {
+        fn()
+      } catch {}
+    }
+  }
+
+  private emitDiagnostics(): void {
+    for (const fn of this.diagnosticListeners) {
       try {
         fn()
       } catch {}
@@ -122,12 +138,12 @@ export class AppStore {
       message,
     }
     this.diagnostics = [entry, ...this.diagnostics].slice(0, 200)
-    this.emit()
+    this.emitDiagnostics()
   }
 
   clearDiagnostics(): void {
     this.diagnostics = []
-    this.emit()
+    this.emitDiagnostics()
   }
 
   updateSettings(patch: Partial<AppSettings>): void {

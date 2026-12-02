@@ -40,6 +40,7 @@ export function ExploreView() {
   const [loading, setLoading] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [blurMode, setBlurMode] = useState(appStore.settings.coverBlurMode)
+  const [selectedDrama, setSelectedDrama] = useState<Drama | null>(null)
   const reqSeqRef = useRef(0)
 
   const currentMod = modules.find((m) => m.id === activeSourceId) || modules[0]
@@ -134,6 +135,13 @@ export function ExploreView() {
       <ScrollView
         navigationTitle={currentMod ? currentMod.manifest.name : "小果影视"}
         navigationBarTitleDisplayMode="inline"
+        navigationDestination={{
+          isPresented: selectedDrama !== null,
+          onChanged: (presented) => {
+            if (!presented) setSelectedDrama(null)
+          },
+          content: selectedDrama ? <DetailView initialDrama={selectedDrama} /> : <VStack />,
+        }}
         refreshable={async () => {
           if (currentMod) await loadTabPage(currentMod.id, activeTab, 1)
         }}
@@ -256,9 +264,10 @@ export function ExploreView() {
             {rankingItems.length > 0 ? (
               <LazyVGrid columns={columns} spacing={14} alignment="leading">
                 {rankingItems.map((entry) => (
-                  <NavigationLink
+                  <Button
                     key={`${entry.rank}_${entry.drama.id}`}
-                    destination={<DetailView initialDrama={entry.drama} />}
+                    buttonStyle="plain"
+                    action={() => setSelectedDrama(entry.drama)}
                   >
                     <PosterCard
                       drama={entry.drama}
@@ -266,15 +275,19 @@ export function ExploreView() {
                       rank={entry.rank}
                       badgeText={entry.metric}
                     />
-                  </NavigationLink>
+                  </Button>
                 ))}
               </LazyVGrid>
             ) : dramas.length > 0 ? (
               <LazyVGrid columns={columns} spacing={14} alignment="leading">
                 {dramas.map((item) => (
-                  <NavigationLink key={item.id} destination={<DetailView initialDrama={item} />}>
+                  <Button
+                    key={item.id}
+                    buttonStyle="plain"
+                    action={() => setSelectedDrama(item)}
+                  >
                     <PosterCard drama={item} blurred={blurred} />
-                  </NavigationLink>
+                  </Button>
                 ))}
               </LazyVGrid>
             ) : !loading ? (

@@ -2,7 +2,7 @@
   "name": "小果影视",
   "icon": "play.tv.fill",
   "color": "rgba(232, 74, 95, 1)",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "entry": "index.tsx",
   "runInApp": true,
   "description": "多站源模块化影视浏览与播放器（由 Xanerix/guoapp 审计并安全迁移至 Scripting，支持 4K 硬件解码与窗口自适应封面网格）",

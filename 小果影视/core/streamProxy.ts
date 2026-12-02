@@ -39,7 +39,8 @@ function decodeKeyBytes(raw: MediaResult["hlsKey"]): Uint8Array | undefined {
 
 const MOBILE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-const MAX_IMAGE_BYTES = 2 * 1024 * 1024
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024
+const MAX_IMAGE_CACHE_ITEM_BYTES = 2 * 1024 * 1024
 const MAX_IMAGE_CACHE = 120
 const ENCRYPTED_COVER_SOURCES = new Set(["yeguo", "huangguo-old", "huangguo-video", "huangguoai", "beabox", "heitao"])
 const COVER_AES_KEY = Uint8Array.from(Buffer.from("f5d965df75336270", "utf8"))
@@ -145,7 +146,14 @@ function isHanimeImageHost(hostname: string): boolean {
 
 function isEncryptedCoverHost(hostname: string): boolean {
   const h = hostname.toLowerCase()
-  return h === "vojggi.cn" || h.endsWith(".vojggi.cn")
+  return (
+    h === "vojggi.cn" ||
+    h.endsWith(".vojggi.cn") ||
+    h === "qnlycc.cn" ||
+    h.endsWith(".qnlycc.cn") ||
+    h === "lkkwip.cn" ||
+    h.endsWith(".lkkwip.cn")
+  )
 }
 
 function needsProxiedImage(rawUrl: string, sourceId?: string): boolean {
@@ -642,7 +650,7 @@ export class LocalStreamProxy {
     }
 
     const doImgFetch = (hdrs: Record<string, string>) =>
-      fetchSafeWithRedirects(targetUrl, method, hdrs, 12)
+      fetchSafeWithRedirects(targetUrl, method, hdrs, 20)
 
     let upstream = await doImgFetch(reqHeaders)
     if (upstream.status === 403 && !isDoubanImageHost(targetHost) && reqHeaders["Referer"]) {
@@ -684,11 +692,13 @@ export class LocalStreamProxy {
       res.end("Invalid Image Payload")
       return
     }
-    if (this.imageCache.size >= MAX_IMAGE_CACHE) {
-      const oldest = this.imageCache.keys().next().value
-      if (oldest !== undefined) this.imageCache.delete(oldest)
+    if (decoded.data.length <= MAX_IMAGE_CACHE_ITEM_BYTES) {
+      if (this.imageCache.size >= MAX_IMAGE_CACHE) {
+        const oldest = this.imageCache.keys().next().value
+        if (oldest !== undefined) this.imageCache.delete(oldest)
+      }
+      this.imageCache.set(targetUrl, { contentType: decoded.mime, data: decoded.data })
     }
-    this.imageCache.set(targetUrl, { contentType: decoded.mime, data: decoded.data })
     res.statusCode = 200
     res.setHeader("Content-Type", decoded.mime)
     res.setHeader("Content-Length", String(decoded.data.length))

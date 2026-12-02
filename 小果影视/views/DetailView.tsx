@@ -112,11 +112,21 @@ export function DetailView({ initialDrama }: { initialDrama: Drama }) {
           {cover ? (
             <Image
               imageUrl={cover}
-              scaleToFill
+              resizable={true}
+              aspectRatio={{ contentMode: "fill" }}
               blur={blurred ? 18 : 0}
               frame={{ width: 108, height: 152 }}
+              clipped={true}
               clipShape={{ type: "rect", cornerRadius: 10 }}
               background={{ style: "secondarySystemFill", shape: { type: "rect", cornerRadius: 10 } }}
+              placeholder={
+                <VStack
+                  frame={{ width: 108, height: 152 }}
+                  background={{ style: "secondarySystemFill", shape: { type: "rect", cornerRadius: 10 } }}
+                >
+                  <Image systemName="film" font={28} foregroundStyle="secondaryLabel" />
+                </VStack>
+              }
             />
           ) : (
             <VStack
@@ -232,7 +242,7 @@ export function DetailView({ initialDrama }: { initialDrama: Drama }) {
                 const label = ch.title || `第 ${episodeNumberOf(ch, absIdx + 1)} 集`
                 return (
                   <Button
-                    key={ch.id}
+                    key={`${absIdx}_${ch.id}`}
                     buttonStyle={isLast ? "borderedProminent" : "bordered"}
                     action={() => void openPlayer(absIdx)}
                   >

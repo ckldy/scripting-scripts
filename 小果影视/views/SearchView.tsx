@@ -3,7 +3,6 @@ import {
   GridItem,
   HStack,
   LazyVGrid,
-  NavigationLink,
   ProgressView,
   ScrollView,
   Spacer,
@@ -30,6 +29,7 @@ export function SearchView({ sourceId }: { sourceId: string }) {
   const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(false)
   const [hasSearched, setHasSearched] = useState(false)
+  const [selectedDrama, setSelectedDrama] = useState<Drama | null>(null)
   const searchSeqRef = useRef(0)
 
   const modInfo = moduleManager.getModule(sourceId)
@@ -101,7 +101,17 @@ export function SearchView({ sourceId }: { sourceId: string }) {
   ]
 
   return (
-    <ScrollView navigationTitle={`搜索 · ${modInfo?.manifest.name || sourceId}`} navigationBarTitleDisplayMode="inline">
+    <ScrollView
+      navigationTitle={`搜索 · ${modInfo?.manifest.name || sourceId}`}
+      navigationBarTitleDisplayMode="inline"
+      navigationDestination={{
+        isPresented: selectedDrama !== null,
+        onChanged: (presented) => {
+          if (!presented) setSelectedDrama(null)
+        },
+        content: selectedDrama ? <DetailView initialDrama={selectedDrama} /> : <VStack />,
+      }}
+    >
       <VStack alignment="leading" spacing={14} padding={16}>
         <HStack spacing={8}>
           <TextField
@@ -189,9 +199,13 @@ export function SearchView({ sourceId }: { sourceId: string }) {
           <VStack spacing={12}>
             <LazyVGrid columns={columns} spacing={14} alignment="leading">
               {results.map((item) => (
-                <NavigationLink key={item.id} destination={<DetailView initialDrama={item} />}>
+                <Button
+                  key={item.id}
+                  buttonStyle="plain"
+                  action={() => setSelectedDrama(item)}
+                >
                   <PosterCard drama={item} blurred={blurred} />
-                </NavigationLink>
+                </Button>
               ))}
             </LazyVGrid>
 

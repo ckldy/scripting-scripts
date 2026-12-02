@@ -29,11 +29,17 @@ export function SettingsView() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticEntry[]>(appStore.diagnostics)
 
   useEffect(() => {
-    return appStore.subscribe(() => {
+    const offStore = appStore.subscribe(() => {
       setSettings(appStore.settings)
-      setDiagnostics(appStore.diagnostics)
       setWdAutoSync(appStore.webdav.autoSync)
     })
+    const offDiag = appStore.subscribeDiagnostics(() => {
+      setDiagnostics(appStore.diagnostics)
+    })
+    return () => {
+      offStore()
+      offDiag()
+    }
   }, [])
 
   const saveWebDav = (nextAuto = wdAutoSync) => {
