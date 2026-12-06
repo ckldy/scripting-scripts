@@ -23,6 +23,12 @@
 
 ## 更新日志
 
+### v1.0.5（跟进上游 `Xanerix/guoapp` `v2.0.6+118` ~ `v2.0.7+119`）
+- **HLS 插播广告过滤**：移植上游 `FilterHLSAds` 算法（#312），在播放列表重写阶段自动剥离基于 `#EXT-X-DISCONTINUITY` 的片头外域广告与片中插播广告分片并正确恢复主片加密密钥/MAP；设置 › 播放设置新增「过滤 HLS 插播广告」开关（默认开启）；
+- **播放进度防异常归零保护**：对齐上游 #312，防止 HLS 分片切换或缓冲瞬态将真实进度异常覆盖回 0 秒，同时保留主动回拖进度条的支持；
+- **单字节 XOR 加密封面解密**：`streamProxy` 封面解码新增首字节为密钥的单字节 XOR 分支（#325，优先级在固定 AES/XOR 密钥之后）；同时补齐 HLS 播放列表 403 去 Referer 自动重试；
+- **站源宿主能力扩展**：`host.fetch` 响应体新增最终地址 `url` 字段；新增并发重定向解析接口 `host.resolveRedirects(urls)`（最多 512 条、8 并发 `HEAD`、同主机最多 5 跳、跨主机校验后立即返回目标地址不穿透外域）并同步接入 `asyncifier`。
+
 ### v1.0.4
 - **根治详情页偶发白屏**：将 `ExploreView` 与 `SearchView` 的详情跳转由 `LazyVGrid` 内嵌 `<NavigationLink destination={...}>` 替换为 `ScrollView` 上单一稳定的受控 `navigationDestination`，彻底避免懒加载网格回收或重渲染时丢失目标视图导致的白屏；
 - **诊断日志订阅隔离**：`appStore` 拆分独立的 `subscribeDiagnostics()`（仅 `SettingsView` 监听），封面报错或代理警告不再触发发现页、追剧页、历史页整页重渲染；

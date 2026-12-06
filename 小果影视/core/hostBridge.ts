@@ -599,9 +599,70 @@ export class ModuleHostRuntime {
           status: res.status,
           headers: res.headers,
           body: req.binary ? res.body : textBody,
+          url: res.finalUrl,
           blocked: false,
           oversized: false,
         }
+      },
+
+      async resolveRedirects(urls: string[]): Promise<string[]> {
+        if (!Array.isArray(urls)) throw new Error("resolveRedirects 需要字符串数组")
+        if (urls.length > 512) throw new Error("重定向解析数量超过上限 512")
+        const list = urls.map((u) => String(u ?? ""))
+        for (const raw of list) {
+          assertModuleAllowedUrl(raw, self.manifest.hosts)
+        }
+        if (list.length === 0) return []
+        const resolved = [...list]
+        let cursor = 0
+        const workerCount = Math.min(8, list.length)
+
+        const resolveOne = async (raw: string): Promise<string> => {
+          let current = raw
+          for (let hop = 0; hop < 5; hop++) {
+            const reqUrl = new URL(current)
+            const ctrl = new AbortController()
+            const timer = setTimeout(() => ctrl.abort(), 8000)
+            try {
+              const res = await fetch(current, {
+                method: "HEAD",
+                headers: { "User-Agent": DEFAULT_UA },
+                timeout: 8,
+                signal: ctrl.signal,
+                handleRedirect: async () => null,
+              })
+              const loc = res.headers.get("location")?.trim() || ""
+              if (res.status >= 300 && res.status < 400 && loc) {
+                const next = new URL(loc, current)
+                validateExternalHttpUrl(next.href, false)
+                if (next.host.toLowerCase() !== reqUrl.host.toLowerCase()) {
+                  return next.href
+                }
+                current = next.href
+                continue
+              }
+              if (res.status >= 200 && res.status < 300) {
+                return current
+              }
+              return raw
+            } catch {
+              return raw
+            } finally {
+              clearTimeout(timer)
+            }
+          }
+          return raw
+        }
+
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (cursor < list.length) {
+              const idx = cursor++
+              resolved[idx] = await resolveOne(list[idx])
+            }
+          })
+        )
+        return resolved
       },
 
       async fetchText(req: {

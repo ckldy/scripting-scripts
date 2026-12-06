@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultPlaybackRate: 1.0,
   autoNextEpisode: true,
   danmakuEnabled: true,
+  filterHlsAds: true,
   playerDecodeMode: "hardware4k",
   termsAcceptedVersion: 0,
   activeSourceId: "jsexample",
@@ -115,6 +116,7 @@ export class AppStore {
     if (savedSettings && typeof savedSettings === "object") {
       this.settings = { ...DEFAULT_SETTINGS, ...savedSettings }
     }
+    streamProxy.setFilterHlsAds(this.settings.filterHlsAds !== false)
     const savedFollows = Storage.get<FollowEntry[]>(FOLLOWS_KEY)
     if (Array.isArray(savedFollows)) {
       this.follows = savedFollows
@@ -149,6 +151,9 @@ export class AppStore {
   updateSettings(patch: Partial<AppSettings>): void {
     this.settings = { ...this.settings, ...patch }
     Storage.set(SETTINGS_KEY, this.settings)
+    if (patch.filterHlsAds !== undefined) {
+      streamProxy.setFilterHlsAds(this.settings.filterHlsAds !== false)
+    }
     this.emit()
   }
 
@@ -433,6 +438,7 @@ export class AppStore {
     if (parsed.settings && typeof parsed.settings === "object") {
       this.settings = { ...DEFAULT_SETTINGS, ...parsed.settings }
       Storage.set(SETTINGS_KEY, this.settings)
+      streamProxy.setFilterHlsAds(this.settings.filterHlsAds !== false)
     }
     if (Array.isArray(parsed.follows)) {
       this.follows = parsed.follows.slice(0, 5000)

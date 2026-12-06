@@ -136,6 +136,11 @@ export function SettingsView() {
           value={settings.danmakuEnabled}
           onChanged={(v) => appStore.updateSettings({ danmakuEnabled: v })}
         />
+        <Toggle
+          title="过滤 HLS 插播广告"
+          value={settings.filterHlsAds}
+          onChanged={(v) => appStore.updateSettings({ filterHlsAds: v })}
+        />
       </Section>
 
       <Section

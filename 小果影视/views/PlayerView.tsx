@@ -191,6 +191,11 @@ export function PlayerView({
   const lastSavedRef = useRef(0)
   const manualVariantRef = useRef<number | null>(null)
   const resolvedCacheRef = useRef<{ chapterId: string; candidates: MediaResult[] } | null>(null)
+  const bestProgressRef = useRef<{ index: number; posSec: number; dropConfirmed: number }>({
+    index: -1,
+    posSec: 0,
+    dropConfirmed: 0,
+  })
 
   const currentChapter = chapters[currentIndex]
   const sourceId = drama.source || drama.id.split(":")[0]
@@ -199,12 +204,22 @@ export function PlayerView({
   latestEpisodeRef.current = { chapter: currentChapter, index: currentIndex }
 
   const saveProgress = (chap: Chapter, idx: number, pos: number, dur: number) => {
+    const cleanPos = Number.isFinite(pos) ? Math.max(0, pos) : 0
+    const prev = bestProgressRef.current
+    if (prev.index === idx && prev.posSec >= 15 && cleanPos < prev.posSec - 10) {
+      // 防止 HLS 插播广告/断片导致瞬时归零覆盖真实观看进度；仅在用户主动回拖并持续播放时才更新
+      if (cleanPos <= 3 || prev.dropConfirmed < 1) {
+        bestProgressRef.current = { ...prev, dropConfirmed: prev.dropConfirmed + 1 }
+        return
+      }
+    }
+    bestProgressRef.current = { index: idx, posSec: cleanPos, dropConfirmed: 0 }
     appStore.recordWatch({
       drama,
       chapterId: chap.id,
       chapterTitle: chap.title || `第 ${episodeNumberOf(chap, idx + 1)} 集`,
       episodeIndex: idx,
-      positionSec: Math.max(0, Math.floor(pos)),
+      positionSec: Math.floor(cleanPos),
       durationSec: Math.max(0, Math.floor(dur)),
       updatedAt: Date.now(),
     })

@@ -89,7 +89,7 @@ function decodeTextCover(buf: Buffer): { data: Buffer; mime: string } | null {
   return mime ? { data: img, mime } : null
 }
 
-function decodeCoverBuffer(buf: Buffer, fallbackCt: string): { data: Buffer; mime: string } | null {
+export function decodeCoverBuffer(buf: Buffer, fallbackCt: string): { data: Buffer; mime: string } | null {
   const directMime = detectImageMime(buf)
   if (directMime) return { data: buf, mime: directMime }
 
@@ -130,8 +130,267 @@ function decodeCoverBuffer(buf: Buffer, fallbackCt: string): { data: Buffer; mim
     if (mime) return { data: xorPlain, mime }
   }
 
+  // 单字节 XOR：首字节为 key，解密后校验魔数
+  if (buf.length > 16) {
+    const key = buf[0]
+    const probeLen = Math.min(256, buf.length - 1)
+    const probe = Buffer.allocUnsafe(probeLen)
+    for (let i = 0; i < probeLen; i++) {
+      probe[i] = buf[i + 1] ^ key
+    }
+    const mime = detectImageMime(probe)
+    if (mime) {
+      const plain = Buffer.allocUnsafe(buf.length - 1)
+      for (let i = 0; i < probeLen; i++) plain[i] = probe[i]
+      for (let i = probeLen; i < plain.length; i++) {
+        plain[i] = buf[i + 1] ^ key
+      }
+      return { data: plain, mime }
+    }
+  }
+
   if (fallbackCt.startsWith("image/")) return { data: buf, mime: fallbackCt }
   return null
+}
+
+function parseExtInfSeconds(line: string): number | null {
+  if (!line.startsWith("#EXTINF:")) return null
+  let value = line.slice(8).trim()
+  const comma = value.indexOf(",")
+  if (comma >= 0) value = value.slice(0, comma)
+  const seconds = parseFloat(value.trim())
+  if (!Number.isFinite(seconds) || seconds < 0) return null
+  return seconds
+}
+
+function hlsSegmentScope(base: string, ref: string): string {
+  try {
+    const resolved = new URL(ref, base || undefined)
+    const host = resolved.hostname.toLowerCase()
+    const slash = resolved.pathname.lastIndexOf("/")
+    const dir = (slash >= 0 ? resolved.pathname.slice(0, slash) : ".").toLowerCase() || "/"
+    if (!host && dir === ".") return ""
+    return `${host}${dir}`
+  } catch {
+    return ""
+  }
+}
+
+function normalizeHLSKeyLine(line: string): string {
+  const m = line.match(/\bMETHOD\s*=\s*([A-Z0-9-]+)/i)
+  if (m && m[1].toUpperCase() === "NONE") return ""
+  return line
+}
+
+export function filterHLSAds(body: string, base: string): string {
+  if (
+    !body.includes("#EXT-X-DISCONTINUITY") ||
+    !body.includes("#EXT-X-ENDLIST") ||
+    body.includes("#EXT-X-STREAM-INF:") ||
+    body.includes("#EXT-X-I-FRAME-STREAM-INF:")
+  ) {
+    return body
+  }
+
+  const lines = body.replace(/\r\n/g, "\n").split("\n")
+  interface HlsSegment {
+    lines: string[]
+    duration: number
+    scope: string
+    effectiveKey: string
+    effectiveMap: string
+    hasKey: boolean
+    hasMap: boolean
+  }
+  interface HlsBlock {
+    segments: HlsSegment[]
+    duration: number
+  }
+
+  const header: string[] = []
+  const footer: string[] = []
+  const blocks: HlsBlock[] = []
+  let current: HlsBlock = { segments: [], duration: 0 }
+  let pending: string[] = []
+  let inSegments = false
+  let pendingDuration = 0
+  let pendingHasKey = false
+  let pendingHasMap = false
+  let activeKey = ""
+  let activeMap = ""
+
+  const flushBlock = () => {
+    if (current.segments.length > 0) {
+      blocks.push(current)
+      current = { segments: [], duration: 0 }
+    }
+  }
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
+    const text = line.trim()
+    if (text === "#EXT-X-ENDLIST") {
+      flushBlock()
+      footer.push(...lines.slice(index))
+      break
+    }
+    if (text === "#EXT-X-DISCONTINUITY") {
+      if (inSegments) flushBlock()
+      continue
+    }
+    if (!text) {
+      if (!inSegments) header.push(line)
+      continue
+    }
+    if (text.startsWith("#")) {
+      if (text.startsWith("#EXT-X-KEY:")) {
+        activeKey = normalizeHLSKeyLine(line)
+        pendingHasKey = true
+        inSegments = true
+        pending.push(line)
+        continue
+      }
+      if (text.startsWith("#EXT-X-MAP:")) {
+        activeMap = line
+        pendingHasMap = true
+        inSegments = true
+        pending.push(line)
+        continue
+      }
+      const sec = parseExtInfSeconds(text)
+      if (sec !== null) {
+        pendingDuration = sec
+        inSegments = true
+        pending.push(line)
+        continue
+      }
+      if (
+        text.startsWith("#EXT-X-BYTERANGE:") ||
+        text.startsWith("#EXT-X-PROGRAM-DATE-TIME:") ||
+        text.startsWith("#EXT-X-GAP") ||
+        text.startsWith("#EXT-X-BITRATE:")
+      ) {
+        inSegments = true
+        pending.push(line)
+        continue
+      }
+      if (!inSegments) header.push(line)
+      else pending.push(line)
+      continue
+    }
+
+    inSegments = true
+    current.segments.push({
+      lines: [...pending, line],
+      duration: pendingDuration,
+      scope: hlsSegmentScope(base, text),
+      effectiveKey: activeKey,
+      effectiveMap: activeMap,
+      hasKey: pendingHasKey,
+      hasMap: pendingHasMap,
+    })
+    current.duration += pendingDuration
+    pending = []
+    pendingDuration = 0
+    pendingHasKey = false
+    pendingHasMap = false
+  }
+  flushBlock()
+
+  if (blocks.length < 2) return body
+
+  let totalDuration = 0
+  let maxBlockDuration = 0
+  const scopeDurations = new Map<string, number>()
+  for (const block of blocks) {
+    totalDuration += block.duration
+    if (block.duration > maxBlockDuration) maxBlockDuration = block.duration
+    for (const seg of block.segments) {
+      if (seg.scope) {
+        scopeDurations.set(seg.scope, (scopeDurations.get(seg.scope) || 0) + seg.duration)
+      }
+    }
+  }
+  if (totalDuration <= 0 || maxBlockDuration <= 0) return body
+
+  let mainScope = ""
+  let mainScopeDuration = 0
+  for (const [scope, dur] of scopeDurations.entries()) {
+    if (dur > mainScopeDuration) {
+      mainScope = scope
+      mainScopeDuration = dur
+    }
+  }
+
+  const isMain: boolean[] = new Array(blocks.length).fill(false)
+  let mainDuration = 0
+  let firstMain = -1
+  let lastMain = -1
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i]
+    if (b.duration >= 30 || b.duration >= maxBlockDuration * 0.4) {
+      isMain[i] = true
+      mainDuration += b.duration
+      if (firstMain < 0) firstMain = i
+      lastMain = i
+    }
+  }
+  if (mainDuration < totalDuration * 0.7) return body
+
+  const hasDominantScope = !!mainScope && mainScopeDuration >= totalDuration * 0.75
+  const ad: boolean[] = new Array(blocks.length).fill(false)
+  let removed = false
+  let keptDuration = 0
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i]
+    if (!isMain[i]) {
+      const outside =
+        !!mainScope &&
+        b.segments.length > 0 &&
+        b.segments.every((s) => s.scope && s.scope !== mainScope)
+      const foreignShort =
+        hasDominantScope && outside && b.duration > 0 && b.duration <= 90 && b.duration < totalDuration * 0.2
+      const midrollShort =
+        firstMain >= 0 && i > firstMain && i < lastMain && b.duration > 0 && b.duration <= 30
+      if (foreignShort || midrollShort) {
+        ad[i] = true
+        removed = true
+        continue
+      }
+    }
+    keptDuration += b.duration
+  }
+  if (!removed || keptDuration < totalDuration * 0.5) return body
+
+  const output: string[] = [...header]
+  let prevKept = -1
+  let emittedKey = ""
+  let emittedMap = ""
+  for (let i = 0; i < blocks.length; i++) {
+    if (ad[i]) continue
+    if (prevKept >= 0 && i === prevKept + 1) {
+      output.push("#EXT-X-DISCONTINUITY")
+    }
+    for (const seg of blocks[i].segments) {
+      if (!seg.hasKey && seg.effectiveKey !== emittedKey) {
+        output.push(seg.effectiveKey || "#EXT-X-KEY:METHOD=NONE")
+        emittedKey = seg.effectiveKey
+      }
+      if (!seg.hasMap && seg.effectiveMap !== emittedMap && seg.effectiveMap) {
+        output.push(seg.effectiveMap)
+        emittedMap = seg.effectiveMap
+      }
+      for (const line of seg.lines) {
+        const trimmed = line.trim()
+        if (trimmed.startsWith("#EXT-X-KEY:")) emittedKey = normalizeHLSKeyLine(line)
+        else if (trimmed.startsWith("#EXT-X-MAP:")) emittedMap = line
+        output.push(line)
+      }
+    }
+    prevKept = i
+  }
+  output.push(...footer)
+  return output.join("\n")
 }
 
 function isDoubanImageHost(hostname: string): boolean {
@@ -207,7 +466,12 @@ export class LocalStreamProxy {
   private readonly imageCache = new Map<string, { contentType: string; data: Buffer }>()
   private readonly sessions = new Map<string, StreamSession>()
   private starting: Promise<string> | null = null
+  private filterHlsAdsEnabled = true
   private onLog?: (level: "info" | "warn" | "error", source: string, message: string) => void
+
+  setFilterHlsAds(enabled: boolean): void {
+    this.filterHlsAdsEnabled = enabled
+  }
 
   setLogger(logger: (level: "info" | "warn" | "error", source: string, message: string) => void): void {
     this.onLog = logger
@@ -371,6 +635,9 @@ export class LocalStreamProxy {
   }
 
   private rewritePlaylist(session: StreamSession, body: string, baseUrl: string): string {
+    if (this.filterHlsAdsEnabled) {
+      body = filterHLSAds(body, baseUrl)
+    }
     const origin = this.origin
     const lines = body.replace(/\r\n/g, "\n").split("\n")
     const out: string[] = []
@@ -495,7 +762,12 @@ export class LocalStreamProxy {
         fetchSafeWithRedirects(asset.address, method, hdrs, 300)
 
       let upstream = await doMediaFetch(upHeaders)
-      if (upstream.status === 403 && asset.kind === "media" && upHeaders["Referer"]) {
+      if (
+        upstream.status === 403 &&
+        upHeaders["Referer"] &&
+        (asset.kind === "media" || asset.kind === "entry_playlist" || asset.kind === "child_playlist") &&
+        !getCfSession(new URL(asset.address).hostname)
+      ) {
         const noRefHeaders = { ...upHeaders }
         delete noRefHeaders["Referer"]
         upstream = await doMediaFetch(noRefHeaders)

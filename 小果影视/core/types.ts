@@ -206,6 +206,7 @@ export interface AppSettings {
   defaultPlaybackRate: number
   autoNextEpisode: boolean
   danmakuEnabled: boolean
+  filterHlsAds: boolean
   playerDecodeMode: PlayerDecodeMode
   termsAcceptedVersion: number
   activeSourceId: string
