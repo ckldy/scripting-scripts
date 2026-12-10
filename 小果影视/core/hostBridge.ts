@@ -702,8 +702,17 @@ export class ModuleHostRuntime {
           try {
             nextAllowed = this.allowedUrl(nextHref, allowlistRequired)
           } catch (err) {
-            if (err instanceof Error && err.message.includes("模块清单未声明")) throw err
             if (err instanceof Error && err.message.includes("禁止访问")) throw err
+            if (err instanceof Error && err.message.includes("模块清单未声明")) {
+              // 站源被站外跳转（常见于站点更换域名、域名被停放或广告劫持）
+              let targetHost = ""
+              try {
+                targetHost = new URL(nextHref).hostname
+              } catch {}
+              throw new Error(
+                `模块「${this.manifest.name}」请求被站外跳转拦截：${targetHost || nextHref}（站点可能已更换域名或存在广告劫持）`
+              )
+            }
             throw new Error(`${this.manifest.name} 重定向地址无效`)
           }
           const nextHost = nextAllowed.url.hostname.toLowerCase()
