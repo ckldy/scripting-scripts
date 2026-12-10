@@ -11,6 +11,8 @@ interface StreamAsset {
   address: string
   contentType: string
   data?: Uint8Array
+  rewritten?: string
+  rewrittenAds?: boolean
 }
 
 interface StreamSession {
@@ -729,7 +731,16 @@ export class LocalStreamProxy {
       res.setHeader("Cache-Control", "no-store")
       if (asset.data && asset.data.length > 0) {
         if (asset.contentType.includes("mpegurl")) {
-          const rewritten = this.rewritePlaylist(session, Buffer.from(asset.data).toString("utf8"), asset.address)
+          const cachedBody = asset.rewritten
+          const cacheValid = cachedBody !== undefined && asset.rewrittenAds === this.filterHlsAdsEnabled
+          const rewritten = cacheValid
+            ? cachedBody
+            : this.rewritePlaylist(session, Buffer.from(asset.data).toString("utf8"), asset.address)
+          if (!cacheValid) {
+            // 播放列表重写结果（含广告过滤）按开关状态缓存，避免同一会话重复解析
+            asset.rewritten = rewritten
+            asset.rewrittenAds = this.filterHlsAdsEnabled
+          }
           const buf = Buffer.from(rewritten, "utf8")
           res.statusCode = 200
           res.setHeader("Content-Type", "application/vnd.apple.mpegurl")
@@ -746,6 +757,8 @@ export class LocalStreamProxy {
 
       validateExternalHttpUrl(asset.address, false)
       const upHeaders: Record<string, string> = { ...session.headers }
+      // 避免上游返回 gzip 压缩体导致代理透传 Content-Encoding 后客户端无法解码
+      upHeaders["Accept-Encoding"] = "identity"
       const range = req.headers["range"]
       if (typeof range === "string" && range) upHeaders["Range"] = range
       const ifRange = req.headers["if-range"]
@@ -804,7 +817,17 @@ export class LocalStreamProxy {
           res.end("Invalid Playlist")
           return
         }
-        const rewritten = this.rewritePlaylist(session, text, finalUrl)
+        const rewritten = (() => {
+          if (asset.rewritten !== undefined && asset.rewrittenAds === this.filterHlsAdsEnabled && finalUrl === asset.address) {
+            return asset.rewritten
+          }
+          const body = this.rewritePlaylist(session, text, finalUrl)
+          if (finalUrl === asset.address) {
+            asset.rewritten = body
+            asset.rewrittenAds = this.filterHlsAdsEnabled
+          }
+          return body
+        })()
         const buf = Buffer.from(rewritten, "utf8")
         res.statusCode = 200
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl")
@@ -900,6 +923,7 @@ export class LocalStreamProxy {
     const reqHeaders: Record<string, string> = {
       "User-Agent": MOBILE_UA,
       Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+      "Accept-Encoding": "identity",
     }
     if (isDoubanImageHost(targetHost)) {
       reqHeaders["Referer"] = "https://movie.douban.com/"

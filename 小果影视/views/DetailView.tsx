@@ -34,6 +34,7 @@ export function DetailView({ initialDrama }: { initialDrama: Drama }) {
   const [chapters, setChapters] = useState<Chapter[]>([])
   const [loading, setLoading] = useState(true)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [errorCode, setErrorCode] = useState("")
   const [groupIndex, setGroupIndex] = useState(0)
   const [followed, setFollowed] = useState(() => appStore.isFollowed(initialDrama.id))
   const [lastWatch, setLastWatch] = useState(() => appStore.lastWatchFor(initialDrama.id))
@@ -46,6 +47,7 @@ export function DetailView({ initialDrama }: { initialDrama: Drama }) {
     const seq = ++reqSeqRef.current
     setLoading(true)
     setErrorMsg(null)
+    setErrorCode("")
     try {
       const res = await moduleManager.detail(modId, sourceIdOf(initialDrama))
       if (seq !== reqSeqRef.current) return
@@ -62,6 +64,7 @@ export function DetailView({ initialDrama }: { initialDrama: Drama }) {
     } catch (err) {
       if (seq !== reqSeqRef.current) return
       setErrorMsg(err instanceof Error ? err.message : String(err))
+      setErrorCode((err as { sourceUnavailable?: boolean } | null)?.sourceUnavailable ? "source_unavailable" : "")
     } finally {
       if (seq === reqSeqRef.current) setLoading(false)
     }
@@ -200,10 +203,15 @@ export function DetailView({ initialDrama }: { initialDrama: Drama }) {
           </HStack>
         ) : errorMsg ? (
           <VStack alignment="leading" spacing={8}>
-            <Text font={13} foregroundStyle="systemRed">
-              {errorMsg}
+            <Text font={15} bold foregroundStyle={errorCode === "source_unavailable" ? "secondaryLabel" : "systemRed"}>
+              {errorCode === "source_unavailable" ? "剧集已下架或不存在" : "剧集信息暂时不可用"}
             </Text>
-            <Button title="重新加载" buttonStyle="bordered" action={() => void loadDetail()} />
+            <Text font={13} foregroundStyle="secondaryLabel">
+              {errorCode === "source_unavailable" ? "该剧集可能已被下架或删除，可返回列表重新选择。" : errorMsg}
+            </Text>
+            {errorCode === "source_unavailable" ? null : (
+              <Button title="重新加载" buttonStyle="bordered" action={() => void loadDetail()} />
+            )}
           </VStack>
         ) : (
           <VStack alignment="leading" spacing={10}>

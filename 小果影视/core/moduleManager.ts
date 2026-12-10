@@ -4,7 +4,8 @@ import { Buffer } from "node:buffer"
 import { fetch } from "scripting"
 import { transformSyncModuleToAsync } from "./asyncifier"
 import { ModuleHostRuntime } from "./hostBridge"
-import { isValidModuleId, isValidSha256Hex, validateExternalHttpUrl } from "./security"
+import { dynamicHostPolicyFingerprint, validateDynamicHostsManifest } from "./dynamicHosts"
+import { hostMatchesAllowlist, isValidModuleId, isValidSha256Hex, validateExternalHttpUrl } from "./security"
 import type {
   Category,
   DanmakuCommentItem,
@@ -12,6 +13,7 @@ import type {
   Drama,
   DramaDetailResult,
   DramaPage,
+  DramaSeason,
   InstalledModuleInfo,
   MediaResult,
   ModuleIndexEntry,
@@ -217,8 +219,8 @@ export class ModuleManager {
     if (manifest.runtime !== "js") {
       throw new Error(`不支持的模块运行时: ${String(manifest.runtime)}`)
     }
-    if (manifest.api !== 1) {
-      throw new Error(`模块接口版本为 ${String(manifest.api)}，当前仅支持 1`)
+    if (manifest.api !== 1 && manifest.api !== 2) {
+      throw new Error(`模块接口版本为 ${String(manifest.api)}，当前支持 1~2`)
     }
     if (typeof manifest.adult !== "boolean") {
       throw new Error("模块缺少 adult 布尔声明")
@@ -233,10 +235,83 @@ export class ModuleManager {
         }
       }
     }
+    validateDynamicHostsManifest(manifest)
     return manifest
   }
 
-  private compileModule(manifest: ModuleManifest, rawCode: string, path: string, enabled: boolean): LoadedModuleInstance {
+  /** 查询其他站源是否已经静态声明某域名（防止动态域名抢占他人静态权限） */
+  private staticHostOwner(host: string, excludeId: string): string | null {
+    const target = host.trim().toLowerCase()
+    if (!target) return null
+    for (const [id, instance] of this.loaded.entries()) {
+      if (id === excludeId) continue
+      if (hostMatchesAllowlist(target, instance.info.manifest.hosts || [])) return id
+      for (const suffix of instance.info.manifest.hostSuffixes || []) {
+        if (suffix && target.endsWith(suffix.toLowerCase())) return id
+      }
+    }
+    return null
+  }
+
+  private dynamicHostsDir(): string {
+    return `${this.modulesRoot()}/.dynamic-hosts`
+  }
+
+  private dynamicHostsPath(id: string): string {
+    return `${this.dynamicHostsDir()}/${id}.json`
+  }
+
+  /** 读取 .dynamic-hosts 中与当前策略指纹匹配的动态域名 */
+  private async readStoredDynamicHosts(manifest: ModuleManifest): Promise<string[]> {
+    if (!manifest.dynamicHosts) return []
+    const path = this.dynamicHostsPath(manifest.id)
+    if (!(await FileManager.exists(path))) return []
+    try {
+      const raw = await FileManager.readAsString(path)
+      const record = JSON.parse(raw) as { fingerprint?: string; hosts?: unknown }
+      if (!record || record.fingerprint !== dynamicHostPolicyFingerprint(manifest.dynamicHosts)) {
+        await FileManager.remove(path).catch(() => {})
+        return []
+      }
+      if (!Array.isArray(record.hosts)) return []
+      return record.hosts.filter((item): item is string => typeof item === "string")
+    } catch {
+      return []
+    }
+  }
+
+  /** 将模块注册的动态域名持久化到 .dynamic-hosts（策略指纹变化时自动失效） */
+  private async persistDynamicHosts(manifest: ModuleManifest, hosts: string[]): Promise<void> {
+    if (!manifest.dynamicHosts) return
+    const path = this.dynamicHostsPath(manifest.id)
+    if (hosts.length === 0) {
+      if (await FileManager.exists(path)) await FileManager.remove(path)
+      return
+    }
+    const dir = this.dynamicHostsDir()
+    if (!(await FileManager.exists(dir))) await FileManager.createDirectory(dir, true)
+    const record = {
+      fingerprint: dynamicHostPolicyFingerprint(manifest.dynamicHosts),
+      hosts,
+      updatedAt: new Date().toISOString(),
+    }
+    await FileManager.writeAsString(path, JSON.stringify(record))
+  }
+
+  private async removeStoredDynamicHosts(id: string): Promise<void> {
+    const path = this.dynamicHostsPath(id)
+    if (await FileManager.exists(path)) {
+      await FileManager.remove(path).catch(() => {})
+    }
+  }
+
+  private compileModule(
+    manifest: ModuleManifest,
+    rawCode: string,
+    path: string,
+    enabled: boolean,
+    initialDynamicHosts: string[] = []
+  ): LoadedModuleInstance {
     if (Buffer.byteLength(rawCode, "utf8") > MAX_ENTRY_BYTES) {
       throw new Error("main.js 超过 4 MB 限制")
     }
@@ -244,6 +319,11 @@ export class ModuleManager {
     const hostRuntime = new ModuleHostRuntime({
       manifest,
       onLog: (level, source, msg) => this.onLog?.(level, source, msg),
+      staticOwner: (host) => this.staticHostOwner(host, manifest.id),
+      initialDynamicHosts,
+      saveDynamicHosts: async (hosts) => {
+        await this.persistDynamicHosts(manifest, hosts)
+      },
     })
     const hostObj = hostRuntime.createHostObject()
 
@@ -324,7 +404,9 @@ export class ModuleManager {
           throw new Error(`模块目录名 ${name} 与清单 id ${manifest.id} 不一致`)
         }
         const rawCode = await FileManager.readAsString(entryPath)
-        const instance = this.compileModule(manifest, rawCode, dir, !disabled.has(manifest.id))
+        const initialDynamicHosts = await this.readStoredDynamicHosts(manifest)
+        const instance = this.compileModule(manifest, rawCode, dir, !disabled.has(manifest.id), initialDynamicHosts)
+        instance.info.activeDynamicHosts = instance.hostRuntime.activeDynamicHosts()
         this.loaded.set(manifest.id, instance)
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
@@ -405,6 +487,7 @@ export class ModuleManager {
     if (await FileManager.exists(dir)) {
       await FileManager.remove(dir)
     }
+    await this.removeStoredDynamicHosts(id)
     this.loaded.delete(id)
     const disabled = this.disabledSet()
     disabled.delete(id)
@@ -522,30 +605,92 @@ export class ModuleManager {
   }
 
   async fetchOnlineIndex(): Promise<{ items: ModuleIndexEntry[]; mirrorIndex: number }> {
-    const errors: string[] = []
-    for (let i = 0; i < MODULE_INDEX_URLS.length; i++) {
-      try {
-        const res = await fetch(MODULE_INDEX_URLS[i])
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        const data = (await res.json()) as { format: number; modules: ModuleIndexEntry[] }
-        if (!data || data.format !== 1 || !Array.isArray(data.modules)) {
-          throw new Error("索引格式无效")
-        }
-        const valid = data.modules.filter(
-          (m) =>
-            m.api === 1 &&
-            isValidModuleId(m.id) &&
-            /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(m.repo) &&
-            /^v\d+\.\d+\.\d+$/.test(m.tag) &&
-            isValidSha256Hex(m.sha256?.["manifest.json"] || "") &&
-            isValidSha256Hex(m.sha256?.["main.js"] || "")
-        )
-        return { items: valid, mirrorIndex: i }
-      } catch (err) {
-        errors.push(err instanceof Error ? err.message : String(err))
+    return await this.raceIndexMirrors()
+  }
+
+  /** 校验单个镜像索引，保留 api 1~2 条目并按 api 高优先、版本新优先去重 */
+  private async fetchIndexMirror(url: string): Promise<ModuleIndexEntry[]> {
+    const res = await fetch(url)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const data = (await res.json()) as { format: number; modules: ModuleIndexEntry[] }
+    if (!data || data.format !== 1 || !Array.isArray(data.modules)) {
+      throw new Error("索引格式无效")
+    }
+    const picked = new Map<string, ModuleIndexEntry>()
+    for (const m of data.modules) {
+      const api = Number(m.api)
+      if (
+        !Number.isInteger(api) || api < 1 || api > 2 ||
+        !isValidModuleId(m.id) ||
+        !/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(m.repo) ||
+        !/^v\d+\.\d+\.\d+$/.test(m.tag) ||
+        !isValidSha256Hex(m.sha256?.["manifest.json"] || "") ||
+        !isValidSha256Hex(m.sha256?.["main.js"] || "")
+      ) {
+        continue
+      }
+      const previous = picked.get(m.id)
+      if (!previous || this.prefersIndexEntry({ ...m, api }, previous)) {
+        picked.set(m.id, { ...m, api })
       }
     }
-    throw new Error(`读取在线仓库索引失败: ${errors.join("；")}`)
+    return Array.from(picked.values())
+  }
+
+  private prefersIndexEntry(candidate: ModuleIndexEntry, existing: ModuleIndexEntry): boolean {
+    if (candidate.api !== existing.api) return candidate.api > existing.api
+    return this.compareVersion(candidate.version, existing.version) > 0
+  }
+
+  /** 语义化版本比较（仅识别 x.y.z 与可选后缀） */
+  private compareVersion(a: string, b: string): number {
+    const parse = (raw: string): number[] => {
+      const core = String(raw ?? "").trim().replace(/^v/i, "").split(/[-+]/)[0]
+      return core.split(".").map((part) => {
+        const n = parseInt(part, 10)
+        return Number.isFinite(n) ? n : 0
+      })
+    }
+    const left = parse(a)
+    const right = parse(b)
+    const len = Math.max(left.length, right.length)
+    for (let i = 0; i < len; i++) {
+      const l = left[i] ?? 0
+      const r = right[i] ?? 0
+      if (l !== r) return l > r ? 1 : -1
+    }
+    return 0
+  }
+
+  /** 阶梯并发竞速镜像：首镜像先发，250ms 阶梯追加，首个成功即返回 */
+  private raceIndexMirrors(): Promise<{ items: ModuleIndexEntry[]; mirrorIndex: number }> {
+    return new Promise((resolve, reject) => {
+      const errors: string[] = []
+      let settled = false
+      let completed = 0
+      const total = MODULE_INDEX_URLS.length
+      MODULE_INDEX_URLS.forEach((url, index) => {
+        setTimeout(() => {
+          if (settled) return
+          void this.fetchIndexMirror(url).then(
+            (items) => {
+              if (settled) return
+              settled = true
+              resolve({ items, mirrorIndex: index })
+            },
+            (err) => {
+              if (settled) return
+              errors.push(err instanceof Error ? err.message : String(err))
+              completed += 1
+              if (completed === total) {
+                settled = true
+                reject(new Error(`读取在线仓库索引失败: ${errors.join("；")}`))
+              }
+            }
+          )
+        }, index * 250)
+      })
+    })
   }
 
   private async fetchVerifiedStoreFile(
@@ -595,7 +740,34 @@ export class ModuleManager {
     if (typeof fn !== "function") {
       throw new Error(`站源 ${mod.info.manifest.name} 不支持 ${fnName}`)
     }
-    return (await fn.apply(mod.exports, args)) as T
+    try {
+      return (await fn.apply(mod.exports, args)) as T
+    } catch (err) {
+      // 模块抛出的 sourceUnavailable 需要跨 vm 边界透传（vm 内 Error 与宿主 TypeError 不同源）
+      const thrown = err as { sourceUnavailable?: boolean; message?: string } | null
+      if (thrown && typeof thrown === "object" && thrown.sourceUnavailable) {
+        const wrapped = new Error(thrown.message || "剧集已下架或不存在") as Error & { sourceUnavailable?: boolean }
+        wrapped.sourceUnavailable = true
+        throw wrapped
+      }
+      throw err
+    }
+  }
+
+  /** 清理模块内存缓存，追剧手动刷新时穿透模块自建的 detail/seasons 缓存 */
+  clearModuleCache(id: string, prefixes?: string[]): void {
+    const mod = this.loaded.get(id)
+    if (!mod) return
+    if (!prefixes || prefixes.length === 0) {
+      mod.hostRuntime.clearCache()
+      return
+    }
+    for (const prefix of prefixes) mod.hostRuntime.clearCache(prefix)
+  }
+
+  /** 当前模块已生效的动态域名（供设置页与模块页展示） */
+  activeDynamicHosts(id: string): string[] {
+    return this.loaded.get(id)?.hostRuntime.activeDynamicHosts() ?? []
   }
 
   async categories(id: string, force = false): Promise<Category[]> {
@@ -621,6 +793,14 @@ export class ModuleManager {
 
   async detail(id: string, sourceId: string): Promise<DramaDetailResult> {
     return await this.invoke<DramaDetailResult>(id, "detail", sourceId)
+  }
+
+  async seasons(id: string, sourceId: string): Promise<DramaSeason[]> {
+    if (!this.hasCapability(id, "seasons")) return []
+    const raw = await this.invoke<DramaSeason[] | { items: DramaSeason[] }>(id, "seasons", sourceId)
+    if (Array.isArray(raw)) return raw
+    if (raw && Array.isArray(raw.items)) return raw.items
+    return []
   }
 
   async rankingPage(id: string, boardId: string, page: number): Promise<RankingPage> {

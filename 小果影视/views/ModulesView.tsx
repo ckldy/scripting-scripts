@@ -15,6 +15,7 @@ import {
 } from "scripting"
 import { moduleManager } from "../core/moduleManager"
 import { appStore } from "../core/store"
+import { describeDynamicHostPolicy, isDynamicHostWarning } from "../core/dynamicHosts"
 import type { InstalledModuleInfo, ModuleIndexEntry } from "../core/types"
 import { presentAccountLogin } from "./AccountLoginView"
 
@@ -70,7 +71,7 @@ export function ModulesView() {
       refreshInstalled()
       await Dialog.alert({
         title: "安装成功",
-        message: `模块「${mod.manifest.name}」v${mod.manifest.version} 已安装并经过 SHA-256 校验。\n允许访问域名：\n${mod.manifest.hosts.join(", ") || "无外部网络"}`,
+        message: `模块「${mod.manifest.name}」v${mod.manifest.version}（接口 v${mod.manifest.api}）已安装并经过 SHA-256 校验。\n允许访问域名：\n${mod.manifest.hosts.join(", ") || "无外部网络"}${mod.manifest.dynamicHosts ? `\n动态域名：${describeDynamicHostPolicy(mod.manifest)}` : ""}`,
       })
     } catch (err) {
       await Dialog.alert({
@@ -182,7 +183,7 @@ export function ModulesView() {
                     {`${mod.manifest.name} (v${mod.manifest.version})`}
                   </Text>
                   <Text font={12} foregroundStyle="secondaryLabel">
-                    {`标识: ${mod.id}${mod.manifest.adult ? " · 限制级" : ""}`}
+                    {`标识: ${mod.id} · 接口 v${mod.manifest.api}${mod.manifest.adult ? " · 限制级" : ""}`}
                   </Text>
                 </VStack>
                 <Spacer />
@@ -202,6 +203,19 @@ export function ModulesView() {
               <Text font={11} foregroundStyle="tertiaryLabel">
                 {`允许域名: ${mod.manifest.hosts.length > 0 ? mod.manifest.hosts.join(", ") : "无网络权限"}`}
               </Text>
+              {mod.manifest.dynamicHosts ? (
+                <Text font={11} foregroundStyle={isDynamicHostWarning(mod.manifest) ? "systemOrange" : "tertiaryLabel"}>
+                  {describeDynamicHostPolicy(mod.manifest)}
+                </Text>
+              ) : null}
+              {mod.manifest.dynamicHosts ? (
+                <Text font={11} foregroundStyle="tertiaryLabel">
+                  {`当前动态域名: ${(() => {
+                    const active = moduleManager.activeDynamicHosts(mod.id)
+                    return active.length > 0 ? active.join(", ") : "尚未获取"
+                  })()}`}
+                </Text>
+              ) : null}
               {mod.error ? (
                 <Text font={12} foregroundStyle="systemRed">
                   {mod.error}
@@ -286,7 +300,7 @@ export function ModulesView() {
                         {entry.description}
                       </Text>
                       <Text font={11} foregroundStyle="tertiaryLabel">
-                        {`${entry.repo}${entry.adult ? " · 限制级" : ""}`}
+                        {`${entry.repo} · 接口 v${entry.api}${entry.adult ? " · 限制级" : ""}`}
                       </Text>
                     </VStack>
                     <Spacer />

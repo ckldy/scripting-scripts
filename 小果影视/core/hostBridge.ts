@@ -4,7 +4,23 @@ import { Buffer } from "node:buffer"
 import { AbortController, Headers, type RequestInit, fetch } from "scripting"
 import { clearCfSession, getCfSession, isCloudflareChallenge, solveCloudflareChallenge } from "./cfSession"
 import { ecdhP256, ecdhP256KeyPair } from "./p256"
-import { assertModuleAllowedUrl, sanitizeFolderName, validateExternalHttpUrl } from "./security"
+import { hostMatchesAllowlist, sanitizeFolderName, validateExternalHttpUrl } from "./security"
+import {
+  DYNAMIC_DISCOVERY_MAX_HOSTS,
+  DYNAMIC_DISCOVERY_TTL_MS,
+  DYNAMIC_HOST_MODE_DISCOVERED,
+  type DynamicHostEntry,
+  buildDynamicHostEntries,
+  dynamicHostMatches,
+  effectiveDynamicHostsMax,
+  extractDiscoveredHostFromUrl,
+  extractDiscoveredHosts,
+  isDynamicHostsHttpsOnly,
+  isStandardPort,
+  normalizeDynamicHost,
+  sourceMatchesUrl,
+  stripSensitiveCrossHostHeaders,
+} from "./dynamicHosts"
 import type { MediaResult, ModuleManifest } from "./types"
 
 const DEFAULT_UA =
@@ -22,6 +38,12 @@ interface CacheEntry {
 export interface HostBridgeOptions {
   manifest: ModuleManifest
   onLog?: (level: "info" | "warn" | "error", source: string, message: string) => void
+  /** 查询其他站源是否已静态声明某域名（用于动态域名抢占校验） */
+  staticOwner?: (host: string) => string | null
+  /** 上次持久化的动态域名（由 moduleManager 从 .dynamic-hosts 目录读取） */
+  initialDynamicHosts?: string[]
+  /** 持久化动态域名（异步写入 .dynamic-hosts 目录） */
+  saveDynamicHosts?: (hosts: string[]) => Promise<void>
 }
 
 type CryptoBuffer = Uint8Array<ArrayBuffer>
@@ -368,17 +390,235 @@ export class ModuleHostRuntime {
   private mutexTail: Promise<void> = Promise.resolve()
   private inExclusive = false
   private nextTicket = 1
+  private dynamicEntries: DynamicHostEntry[] = []
+  private readonly discovered = new Map<string, number>()
+  private readonly staticOwner?: (host: string) => string | null
+  private readonly saveDynamicHosts?: (hosts: string[]) => Promise<void>
 
   constructor(options: HostBridgeOptions) {
     this.manifest = options.manifest
     this.onLog = options.onLog
+    this.staticOwner = options.staticOwner
+    this.saveDynamicHosts = options.saveDynamicHosts
     if (options.manifest.baseUrl) {
       this.preferredSiteUrl = options.manifest.baseUrl.replace(/\/+$/, "")
+    }
+    if (options.initialDynamicHosts && options.initialDynamicHosts.length > 0) {
+      this.restoreDynamicHosts(options.initialDynamicHosts)
     }
   }
 
   private log(level: "info" | "warn" | "error", msg: string) {
     this.onLog?.(level, this.manifest.id, msg)
+  }
+
+  /** 模块接口 v2 且声明了 dynamicHosts 时才启用动态域名能力 */
+  private dynamicEnabled(): boolean {
+    return this.manifest.api >= 2 && this.manifest.dynamicHosts != null
+  }
+
+  private allowsStatic(host: string): boolean {
+    return hostMatchesAllowlist(host, this.manifest.hosts || [])
+  }
+
+  private allowsDynamic(host: string): boolean {
+    if (!this.dynamicEnabled()) return false
+    return dynamicHostMatches(this.dynamicEntries, this.manifest.dynamicHosts?.includeSubdomains === true, host)
+  }
+
+  /**
+   * 校验请求地址：静态 hosts 或已激活的动态域名。
+   * 动态域名额外要求 HTTPS（httpsOnly 时）、标准端口、不得携带内嵌凭据。
+   */
+  private allowedUrl(raw: string, requireAllowlist: boolean): { url: URL; dynamic: boolean } {
+    const parsed = validateExternalHttpUrl(raw, false)
+    if (!requireAllowlist) return { url: parsed, dynamic: false }
+    const host = parsed.hostname.toLowerCase()
+    if (this.allowsStatic(host)) return { url: parsed, dynamic: false }
+    if (this.dynamicEnabled() && this.allowsDynamic(host)) {
+      if (parsed.username || parsed.password) {
+        throw new Error("动态域名请求不能包含认证信息")
+      }
+      const cfg = this.manifest.dynamicHosts
+      if (isDynamicHostsHttpsOnly(cfg) && parsed.protocol !== "https:") {
+        throw new Error(`动态域名 ${host} 仅允许 HTTPS 访问`)
+      }
+      if (!isStandardPort(parsed.protocol.replace(/:$/, ""), parsed.port)) {
+        throw new Error(`动态域名 ${host} 不支持非标准端口`)
+      }
+      return { url: parsed, dynamic: true }
+    }
+    throw new Error(`模块清单未声明访问域名: ${host}`)
+  }
+
+  activeDynamicHosts(): string[] {
+    return this.dynamicEntries.map((entry) => entry.host)
+  }
+
+  /** 清理模块内存缓存（不传前缀时全部清空），供追剧主动查更新穿透缓存 */
+  clearCache(prefix?: string): number {
+    if (prefix === undefined || prefix === "") {
+      const total = this.cache.size
+      this.cache.clear()
+      return total
+    }
+    let removed = 0
+    for (const key of Array.from(this.cache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.cache.delete(key)
+        removed += 1
+      }
+    }
+    return removed
+  }
+
+  discoveredHosts(): string[] {
+    const now = Date.now()
+    const out: string[] = []
+    for (const [host, expires] of this.discovered) {
+      if (expires > now) out.push(host)
+      else this.discovered.delete(host)
+    }
+    return out.sort()
+  }
+
+  private isDiscoverySource(rawUrl: string): boolean {
+    const cfg = this.manifest.dynamicHosts
+    return Boolean(cfg && cfg.mode === DYNAMIC_HOST_MODE_DISCOVERED && cfg.sources && sourceMatchesUrl(cfg.sources, rawUrl))
+  }
+
+  private recordDiscoveredHosts(hosts: string[]): void {
+    const cfg = this.manifest.dynamicHosts
+    if (!cfg || cfg.mode !== DYNAMIC_HOST_MODE_DISCOVERED || hosts.length === 0) return
+    const now = Date.now()
+    const expires = now + DYNAMIC_DISCOVERY_TTL_MS
+    for (const [host, exp] of this.discovered) {
+      if (exp <= now) this.discovered.delete(host)
+    }
+    for (const raw of hosts) {
+      let host: string
+      try {
+        host = normalizeDynamicHost(raw)
+      } catch {
+        continue
+      }
+      if (!this.discovered.has(host) && this.discovered.size >= DYNAMIC_DISCOVERY_MAX_HOSTS) {
+        let oldestHost = ""
+        let oldestExpires = Infinity
+        for (const [candidate, exp] of this.discovered) {
+          if (exp < oldestExpires) {
+            oldestExpires = exp
+            oldestHost = candidate
+          }
+        }
+        if (oldestHost) this.discovered.delete(oldestHost)
+      }
+      this.discovered.set(host, expires)
+    }
+  }
+
+  private recordDiscoveredUrl(baseUrl: string, rawRef: string): void {
+    const cfg = this.manifest.dynamicHosts
+    if (!cfg || cfg.mode !== DYNAMIC_HOST_MODE_DISCOVERED) return
+    const host = extractDiscoveredHostFromUrl(baseUrl, rawRef, isDynamicHostsHttpsOnly(cfg))
+    if (host) this.recordDiscoveredHosts([host])
+  }
+
+  /** 从导航源响应（Location、最终地址与文本响应体）收集候选动态域名 */
+  private recordDiscoveredResponse(
+    requestUrl: string,
+    headers: Record<string, string[]>,
+    bodyText: string,
+    contentType: string,
+    finalUrl: string
+  ): void {
+    if (!this.isDiscoverySource(requestUrl)) return
+    const cfg = this.manifest.dynamicHosts
+    const httpsOnly = isDynamicHostsHttpsOnly(cfg)
+    const locations = headers["location"] || headers["Location"] || []
+    for (const location of locations) {
+      const host = extractDiscoveredHostFromUrl(requestUrl, location, httpsOnly)
+      if (host) this.recordDiscoveredHosts([host])
+    }
+    if (finalUrl) {
+      const host = extractDiscoveredHostFromUrl("", finalUrl, httpsOnly)
+      if (host) this.recordDiscoveredHosts([host])
+    }
+    if (bodyText) {
+      this.recordDiscoveredHosts(extractDiscoveredHosts(bodyText, contentType, httpsOnly))
+    }
+  }
+
+  private restoreDynamicHosts(hosts: string[]): void {
+    const cfg = this.manifest.dynamicHosts
+    if (!cfg || hosts.length === 0) return
+    const max = effectiveDynamicHostsMax(cfg)
+    const normalized: string[] = []
+    const seen = new Set<string>()
+    for (const raw of hosts) {
+      let host: string
+      try {
+        host = normalizeDynamicHost(raw)
+      } catch {
+        continue
+      }
+      if (seen.has(host)) continue
+      const owner = this.staticOwner?.(host)
+      if (owner && owner !== this.manifest.id) continue
+      seen.add(host)
+      normalized.push(host)
+      if (normalized.length >= max) break
+    }
+    this.dynamicEntries = buildDynamicHostEntries(normalized, cfg.includeSubdomains === true)
+  }
+
+  /** 覆盖式注册动态公网域名（仅模块接口 v2 可调用） */
+  async setDynamicHosts(rawHosts: string[]): Promise<string[]> {
+    const cfg = this.manifest.dynamicHosts
+    if (!cfg) throw new Error("模块清单未声明 dynamicHosts")
+    if (!Array.isArray(rawHosts)) throw new Error("setDynamicHosts 需要字符串数组")
+    const max = effectiveDynamicHostsMax(cfg)
+    if (rawHosts.length > max) throw new Error(`动态域名数量超过上限 ${max}`)
+    const now = Date.now()
+    const discoveredActive = new Set<string>()
+    for (const [host, expires] of this.discovered) {
+      if (expires > now) discoveredActive.add(host)
+      else this.discovered.delete(host)
+    }
+    const existing = new Set(this.dynamicEntries.map((entry) => entry.host))
+    const normalized: string[] = []
+    const seen = new Set<string>()
+    for (const raw of rawHosts) {
+      const host = normalizeDynamicHost(raw)
+      if (seen.has(host)) continue
+      const owner = this.staticOwner?.(host)
+      if (owner && owner !== this.manifest.id) {
+        throw new Error(`动态域名 ${host} 已被站源 ${owner} 静态声明`)
+      }
+      if (
+        cfg.mode === DYNAMIC_HOST_MODE_DISCOVERED &&
+        !discoveredActive.has(host) &&
+        !existing.has(host) &&
+        !this.allowsStatic(host)
+      ) {
+        throw new Error(`动态域名 ${host} 未由清单声明的导航源发现`)
+      }
+      seen.add(host)
+      normalized.push(host)
+    }
+    if (normalized.length > max) throw new Error(`动态域名数量超过上限 ${max}`)
+    if (this.saveDynamicHosts) await this.saveDynamicHosts(normalized)
+    this.dynamicEntries = buildDynamicHostEntries(normalized, cfg.includeSubdomains === true)
+    if (this.preferredSiteUrl) {
+      try {
+        const pref = new URL(this.preferredSiteUrl)
+        const host = pref.hostname.toLowerCase()
+        if (!this.allowsStatic(host) && !this.allowsDynamic(host)) this.preferredSiteUrl = ""
+      } catch {
+        this.preferredSiteUrl = ""
+      }
+    }
+    return normalized
   }
 
   private async safeFetchHop(
@@ -390,6 +630,7 @@ export class ModuleHostRuntime {
       timeoutMs?: number
       limit?: number
       followRedirects?: boolean
+      noRedirect?: boolean
       requireModuleAllowlist?: boolean
       _cfRetried?: boolean
     }
@@ -397,9 +638,10 @@ export class ModuleHostRuntime {
     const limit = Math.min(Math.max(init.limit || DEFAULT_FETCH_LIMIT, 1024), MAX_FETCH_LIMIT)
     const timeoutMs = Math.min(Math.max(init.timeoutMs || 15000, 1000), 45000)
 
-    const parsed = init.requireModuleAllowlist !== false
-      ? assertModuleAllowedUrl(rawUrl, this.manifest.hosts)
-      : validateExternalHttpUrl(rawUrl, false)
+    const allowlistRequired = init.requireModuleAllowlist !== false
+    const parsed = this.allowedUrl(rawUrl, allowlistRequired).url
+    // noRedirect 仅在模块接口 v2 生效，3xx 原样返回给模块自行处理
+    const noRedirect = Boolean(init.noRedirect) && this.manifest.api >= 2
 
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -407,12 +649,12 @@ export class ModuleHostRuntime {
     let needCfSolve = false
     let cfTargetUrl = parsed.href
     try {
-      const baseHeaders: Record<string, string> = {
+      const hopHeadersBase: Record<string, string> = {
         "User-Agent": DEFAULT_UA,
         ...(init.headers || {}),
       }
       const applyCfForHost = (hostname: string): Record<string, string> => {
-        const hopHeaders: Record<string, string> = { ...baseHeaders }
+        const hopHeaders: Record<string, string> = { ...hopHeadersBase }
         const cf = getCfSession(hostname)
         if (cf) {
           for (const k of Object.keys(hopHeaders)) {
@@ -454,24 +696,28 @@ export class ModuleHostRuntime {
         res = await fetch(currentUrl, fetchInit)
         const loc = res.headers.get("location")
         if (res.status >= 300 && res.status < 400 && loc) {
-          if (!init.followRedirects) {
+          if (noRedirect) break
+          const nextHref = new URL(loc, currentUrl).href
+          let nextAllowed: { url: URL; dynamic: boolean }
+          try {
+            nextAllowed = this.allowedUrl(nextHref, allowlistRequired)
+          } catch (err) {
+            if (err instanceof Error && err.message.includes("模块清单未声明")) throw err
+            if (err instanceof Error && err.message.includes("禁止访问")) throw err
+            throw new Error(`${this.manifest.name} 重定向地址无效`)
+          }
+          const nextHost = nextAllowed.url.hostname.toLowerCase()
+          // 未显式开启跨站跟随（followRedirects）时，仅允许同站重定向，跨站一律视为异常
+          if (!init.followRedirects && nextHost !== parsed.hostname.toLowerCase()) {
             throw new Error(`${this.manifest.name} 接口重定向异常`)
           }
           redirectHops += 1
           if (redirectHops > 5) {
             throw new Error(`${this.manifest.name} 重定向次数过多`)
           }
-          let nextParsed: URL
-          try {
-            const nextHref = new URL(loc, currentUrl).href
-            nextParsed =
-              init.requireModuleAllowlist !== false
-                ? assertModuleAllowedUrl(nextHref, this.manifest.hosts)
-                : validateExternalHttpUrl(nextHref, false)
-          } catch (err) {
-            if (err instanceof Error && err.message.includes("模块清单未声明")) throw err
-            if (err instanceof Error && err.message.includes("禁止访问")) throw err
-            throw new Error(`${this.manifest.name} 重定向地址无效`)
+          if (nextHost !== currentHost.toLowerCase()) {
+            // 跨站重定向剥离 Authorization / Cookie 等敏感头，避免凭证外泄
+            stripSensitiveCrossHostHeaders(hopHeadersBase, currentHost, nextHost)
           }
           if (res.status === 301 || res.status === 302 || res.status === 303) {
             if (currentMethod !== "GET" && currentMethod !== "HEAD") {
@@ -479,8 +725,8 @@ export class ModuleHostRuntime {
               currentBody = undefined
             }
           }
-          currentUrl = nextParsed.href
-          currentHost = nextParsed.hostname
+          currentUrl = nextAllowed.url.href
+          currentHost = nextAllowed.url.hostname
           continue
         }
         break
@@ -488,6 +734,17 @@ export class ModuleHostRuntime {
       const status = res.status
       const buf = new Uint8Array(await res.arrayBuffer())
       const finalUrl = res.url || currentUrl
+      const headersRecord = headersToRecord(res.headers)
+      const contentType = res.headers.get("content-type") || ""
+      if (allowlistRequired) {
+        this.recordDiscoveredResponse(
+          rawUrl,
+          headersRecord,
+          Buffer.from(buf.subarray(0, Math.min(buf.length, 256 * 1024))).toString("utf8"),
+          contentType,
+          finalUrl
+        )
+      }
       const preview = status >= 400 ? Buffer.from(buf.subarray(0, 8192)).toString("utf8") : ""
       if (!init._cfRetried && isCloudflareChallenge(status, res.headers, preview)) {
         cfTargetUrl = currentUrl
@@ -505,7 +762,7 @@ export class ModuleHostRuntime {
         }
         return {
           status,
-          headers: headersToRecord(res.headers),
+          headers: headersRecord,
           body: buf.length > limit ? buf.subarray(0, limit) : buf,
           finalUrl,
           oversized: buf.length > limit,
@@ -529,7 +786,7 @@ export class ModuleHostRuntime {
     const id = this.manifest.id
     const self = this
 
-    return {
+    const hostObject: Record<string, any> = {
       source: id,
       dramaId(sourceId: string): string {
         return `${id}:${String(sourceId ?? "")}`
@@ -545,7 +802,7 @@ export class ModuleHostRuntime {
       reportProgress: () => {},
 
       async reserve(req: { url: string; lane?: string; background?: boolean }): Promise<number> {
-        assertModuleAllowedUrl(req.url, self.manifest.hosts)
+        self.allowedUrl(req.url, true)
         return self.nextTicket++
       },
 
@@ -563,6 +820,7 @@ export class ModuleHostRuntime {
         timeoutMs?: number
         limit?: number
         followRedirects?: boolean
+        noRedirect?: boolean
         anyStatus?: boolean
         acceptStatus?: number[]
       }) {
@@ -574,6 +832,7 @@ export class ModuleHostRuntime {
           timeoutMs: req.timeoutMs,
           limit: req.limit,
           followRedirects: req.followRedirects,
+          noRedirect: req.noRedirect,
           requireModuleAllowlist: true,
         })
         const textBody = Buffer.from(res.body).toString("utf8")
@@ -610,7 +869,7 @@ export class ModuleHostRuntime {
         if (urls.length > 512) throw new Error("重定向解析数量超过上限 512")
         const list = urls.map((u) => String(u ?? ""))
         for (const raw of list) {
-          assertModuleAllowedUrl(raw, self.manifest.hosts)
+          self.allowedUrl(raw, true)
         }
         if (list.length === 0) return []
         const resolved = [...list]
@@ -636,12 +895,17 @@ export class ModuleHostRuntime {
                 const next = new URL(loc, current)
                 validateExternalHttpUrl(next.href, false)
                 if (next.host.toLowerCase() !== reqUrl.host.toLowerCase()) {
+                  // 导航源发现的跨站目标只校验并返回，不继续透打外域
+                  if (self.isDiscoverySource(raw)) {
+                    self.recordDiscoveredUrl(current, next.href)
+                  }
                   return next.href
                 }
                 current = next.href
                 continue
               }
               if (res.status >= 200 && res.status < 300) {
+                if (self.isDiscoverySource(raw)) self.recordDiscoveredUrl("", current)
                 return current
               }
               return raw
@@ -674,11 +938,17 @@ export class ModuleHostRuntime {
         body?: string
         mirrors?: string[]
       }) {
-        const candidates = [req.url, ...(req.mirrors || [])]
+        const discoverySource = self.isDiscoverySource(req.url)
+        const candidates = [req.url]
+        for (const mirror of req.mirrors || []) {
+          // 导航源镜像同样必须是清单声明的导航源，避免借 mirrors 绕过动态域名发现限制
+          if (discoverySource && !self.isDiscoverySource(mirror)) continue
+          candidates.push(mirror)
+        }
         let lastErr: unknown = null
         for (const candidate of candidates) {
           try {
-            assertModuleAllowedUrl(candidate, self.manifest.hosts)
+            self.allowedUrl(candidate, true)
             const headers: Record<string, string> = {}
             if (req.referer) headers["Referer"] = req.referer
             if (req.userAgent) headers["User-Agent"] = req.userAgent
@@ -948,5 +1218,17 @@ export class ModuleHostRuntime {
         return new Uint8Array(out)
       },
     }
+
+    // 模块接口 v2 专属的动态域名能力，旧版模块（api: 1）拿不到这些方法
+    if (this.manifest.api >= 2) {
+      hostObject.setDynamicHosts = async (hosts: string[]): Promise<string[]> => {
+        const updated = await self.setDynamicHosts(hosts)
+        return updated
+      }
+      hostObject.dynamicHosts = (): string[] => self.activeDynamicHosts()
+      hostObject.discoveredHosts = (): string[] => self.discoveredHosts()
+    }
+
+    return hostObject
   }
 }

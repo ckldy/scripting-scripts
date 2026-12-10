@@ -45,11 +45,17 @@ export function FollowView() {
       : follows.filter((f) => (f.drama.source || f.drama.id.split(":")[0]) === sourceFilter)
 
   const runCheckUpdates = async () => {
+    if (checking) return
     setChecking(true)
     setStatusMsg(null)
     try {
-      const updated = await appStore.checkFollowUpdates()
-      setStatusMsg(updated > 0 ? `发现 ${updated} 部剧集有新更新` : "全部追剧已是最新")
+      const scope = sourceFilter === "all" ? undefined : sourceFilter
+      const result = await appStore.checkFollowUpdates(scope)
+      const parts: string[] = []
+      parts.push(result.updated > 0 ? `发现 ${result.updated} 部有新更新` : "暂无新更新")
+      if (result.checked > 0) parts.push(`已检查 ${result.checked} 部`)
+      if (result.failed > 0) parts.push(`${result.failed} 部检查失败`)
+      setStatusMsg(parts.join("，"))
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : String(err))
     } finally {
@@ -62,6 +68,9 @@ export function FollowView() {
       <List
         navigationTitle="追剧"
         navigationBarTitleDisplayMode="inline"
+        refreshable={async () => {
+          await runCheckUpdates()
+        }}
         toolbar={{
           topBarLeading: (
             <NavigationLink destination={<HistoryView />}>
@@ -170,7 +179,9 @@ export function FollowView() {
                       </Text>
                       {entry.hasUpdate ? (
                         <Text font={12} foregroundStyle="systemRed" bold>
-                          {`有更新 +${entry.updatedCount || 1} 集`}
+                          {entry.newSeasonCount
+                            ? `有新一季 +${entry.newSeasonCount} 季`
+                            : `有更新 +${entry.updatedCount || 1} 集`}
                         </Text>
                       ) : null}
                     </VStack>

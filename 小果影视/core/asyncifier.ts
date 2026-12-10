@@ -6,6 +6,7 @@ const ASYNC_HOST_METHODS = new Set([
   "fetchText",
   "fetchPlaylist",
   "resolveRedirects",
+  "setDynamicHosts",
   "sleep",
   "reserve",
   "prepareWebMedia",

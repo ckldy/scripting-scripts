@@ -128,6 +128,14 @@ export interface DanmakuCommentItem {
   author?: string
 }
 
+export interface DynamicHostPolicy {
+  mode: "discovered" | "script" | string
+  sources?: string[]
+  max?: number
+  httpsOnly?: boolean
+  includeSubdomains?: boolean
+}
+
 export interface ModuleManifest {
   id: string
   name: string
@@ -136,6 +144,7 @@ export interface ModuleManifest {
   runtime: "js" | string
   api: number
   hosts: string[]
+  dynamicHosts?: DynamicHostPolicy
   capabilities?: string[]
   adult: boolean
   allowEmptyCatalog?: boolean
@@ -160,6 +169,7 @@ export interface InstalledModuleInfo {
   enabled: boolean
   bundled: boolean
   path: string
+  activeDynamicHosts?: string[]
   error?: string
 }
 
@@ -188,6 +198,11 @@ export interface WatchEntry {
   updatedAt: number
 }
 
+export interface DramaSeason {
+  number: number
+  drama: Drama
+}
+
 export interface FollowEntry {
   drama: Drama
   followedAt: number
@@ -195,6 +210,9 @@ export interface FollowEntry {
   latestEpisodeCount?: number
   hasUpdate?: boolean
   updatedCount?: number
+  knownSeasonIds?: string[]
+  seasonsSeeded?: boolean
+  newSeasonCount?: number
 }
 
 export type CoverBlurMode = "off" | "adult" | "all"

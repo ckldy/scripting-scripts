@@ -164,7 +164,7 @@ export class AppStore {
   addRecentSearch(query: string): void {
     const q = query.trim()
     if (!q) return
-    const next = [q, ...this.settings.recentSearches.filter((x) => x !== q)].slice(0, 15)
+    const next = [q, ...this.settings.recentSearches.filter((x) => x !== q)].slice(0, 100)
     this.updateSettings({ recentSearches: next })
   }
 
@@ -200,47 +200,96 @@ export class AppStore {
     this.scheduleAutoSync()
   }
 
-  async checkFollowUpdates(): Promise<number> {
+  /**
+   * 手动检查追剧更新：穿透模块自建 detail/seasons 缓存，同时比对集数与分季基线。
+   * @param source 可选，仅检查指定站源的追剧
+   */
+  async checkFollowUpdates(source?: string): Promise<{ checked: number; updated: number; failed: number }> {
+    const followId = (entry: FollowEntry) => entry.drama.source || entry.drama.id.split(":")[0]
+    const targets = new Set(
+      this.follows.filter((item) => (source ? followId(item) === source : true)).map((item) => item.drama.id)
+    )
     let updatedTotal = 0
-    const next: FollowEntry[] = []
+    let checked = 0
+    let failed = 0
+    const nextById = new Map<string, FollowEntry>()
+
     for (const item of this.follows) {
-      const modId = item.drama.source || item.drama.id.split(":")[0]
-      const mod = moduleManager.getModule(modId)
-      if (!mod || !mod.enabled || mod.error) {
-        next.push(item)
+      if (!targets.has(item.drama.id)) {
+        nextById.set(item.drama.id, item)
         continue
       }
+      const modId = followId(item)
+      const mod = moduleManager.getModule(modId)
+      if (!mod || !mod.enabled || mod.error) {
+        nextById.set(item.drama.id, item)
+        continue
+      }
+      const sourceId = sourceIdOf(item.drama)
+      // 主动刷新必须绕过模块自身的短期缓存，否则拿到的仍是旧集数
+      moduleManager.clearModuleCache(modId, [
+        `detail:${sourceId}`,
+        `seasons:${sourceId}`,
+        `book:${sourceId}`,
+      ])
       try {
-        const detail = await moduleManager.detail(modId, sourceIdOf(item.drama))
+        const detail = await moduleManager.detail(modId, sourceId)
         const newCount = detail.chapters.length
         const prevCount = item.latestEpisodeCount ?? totalEpisodeCountOf(item.drama) ?? newCount
-        if (newCount > prevCount) {
-          updatedTotal++
-          next.push({
-            ...item,
-            drama: { ...item.drama, ...detail.drama },
-            lastCheckedAt: Date.now(),
-            latestEpisodeCount: newCount,
-            hasUpdate: true,
-            updatedCount: newCount - prevCount,
-          })
-        } else {
-          next.push({
-            ...item,
-            drama: { ...item.drama, ...detail.drama },
-            lastCheckedAt: Date.now(),
-            latestEpisodeCount: newCount,
-          })
+        let entry: FollowEntry = {
+          ...item,
+          drama: { ...item.drama, ...detail.drama },
+          lastCheckedAt: Date.now(),
+          latestEpisodeCount: newCount,
         }
+        let episodeUpdate = false
+        if (newCount > prevCount) {
+          episodeUpdate = true
+          entry.hasUpdate = true
+          entry.updatedCount = newCount - prevCount
+        }
+
+        // 分季站源：首次建立季基线（不报更新），后续新增季则标红
+        if (moduleManager.hasCapability(modId, "seasons")) {
+          try {
+            const seasons = await moduleManager.seasons(modId, sourceId)
+            const ids = seasons.map((season) => season.drama?.id || "").filter((id) => id.length > 0)
+            if (ids.length > 0) {
+              const known = item.knownSeasonIds || []
+              if (!item.seasonsSeeded) {
+                entry.knownSeasonIds = ids
+                entry.seasonsSeeded = true
+              } else {
+                const fresh = ids.filter((id) => !known.includes(id))
+                if (fresh.length > 0) {
+                  entry.knownSeasonIds = Array.from(new Set([...known, ...fresh]))
+                  entry.hasUpdate = true
+                  entry.newSeasonCount = (item.newSeasonCount || 0) + fresh.length
+                  if (!episodeUpdate) updatedTotal += 1
+                }
+              }
+            }
+          } catch {
+            // 分季查询失败不影响主集数结果
+          }
+        }
+
+        if (episodeUpdate) updatedTotal += 1
+        checked += 1
+        nextById.set(item.drama.id, entry)
       } catch {
-        next.push(item)
+        failed += 1
+        nextById.set(item.drama.id, item)
       }
     }
+
+    const next = this.follows.map((item) => nextById.get(item.drama.id) ?? item)
     next.sort((a, b) => Number(!!b.hasUpdate) - Number(!!a.hasUpdate) || b.followedAt - a.followedAt)
     this.follows = next
     Storage.set(FOLLOWS_KEY, this.follows)
     this.emit()
-    return updatedTotal
+    this.scheduleAutoSync()
+    return { checked, updated: updatedTotal, failed }
   }
 
   clearFollowUpdateBadge(dramaId: string): void {
@@ -335,14 +384,20 @@ export class AppStore {
     body?: string
   ): Promise<Awaited<ReturnType<typeof fetch>>> {
     let currentUrl = rawUrl
-    let currentMethod = method
+    let currentMethod = method.toUpperCase()
     let currentBody = body
+    let currentHeaders: Record<string, string> = { ...extraHeaders }
     const baseOrigin = new URL(rawUrl).origin
-    for (let hop = 0; hop <= 3; hop++) {
+    for (let hop = 0; hop <= 5; hop++) {
       const targetOrigin = new URL(currentUrl).origin
-      const headers: Record<string, string> = { ...extraHeaders }
-      if (targetOrigin === baseOrigin) {
+      const sameOrigin = targetOrigin === baseOrigin
+      const headers: Record<string, string> = { ...currentHeaders }
+      if (sameOrigin) {
         Object.assign(headers, this.webDavHeaders())
+      }
+      // 强制非压缩响应，避免代理透传 Content-Encoding 导致 JSON 解析失败
+      if (currentMethod === "GET" || currentMethod === "HEAD") {
+        headers["Accept-Encoding"] = "identity"
       }
       const res = await fetch(currentUrl, {
         method: currentMethod,
@@ -353,12 +408,26 @@ export class AppStore {
       })
       const loc = res.headers.get("location")
       if (res.status >= 300 && res.status < 400 && loc) {
-        if (hop >= 3) throw new Error("WebDAV 重定向次数过多")
+        if (hop >= 5) throw new Error("WebDAV 重定向次数过多")
         const nextUrl = new URL(loc, currentUrl)
         if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
           throw new Error("WebDAV 重定向协议不受支持")
         }
-        if ((res.status === 301 || res.status === 302 || res.status === 303) && currentMethod === "POST") {
+        const isRead = currentMethod === "GET" || currentMethod === "HEAD"
+        // 写请求不允许跳转到其他主机，避免凭证/PUT 体发往外域；读请求允许 Alist 等跨主机 302 下载
+        if (!isRead && nextUrl.origin !== baseOrigin) {
+          throw new Error("WebDAV 重定向地址异常")
+        }
+        if (nextUrl.origin !== baseOrigin) {
+          // 跨主机读跳转剥离凭证与条件请求头
+          currentHeaders = Object.fromEntries(
+            Object.entries(currentHeaders).filter(([key]) => {
+              const k = key.toLowerCase()
+              return k !== "authorization" && k !== "if-none-match"
+            })
+          )
+        }
+        if ((res.status === 301 || res.status === 302 || res.status === 303) && !isRead) {
           currentMethod = "GET"
           currentBody = undefined
         }

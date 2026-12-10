@@ -23,6 +23,17 @@
 
 ## 更新日志
 
+### v1.0.7（跟进上游 `Xanerix/guoapp` `v2.0.7+119` 后续 `38` 个提交）
+- **模块接口 v2 与双档动态域名**（上游 `ed104a3d`）：支持 `api: 1/2` 双版本模块，`dynamicHosts` 提供 `discovered`（导航页发现背书）与 `script`（脚本注册）两种模式；新增 `host.setDynamicHosts / dynamicHosts / discoveredHosts`（仅 `api >= 2` 可见），动态域名强制公网域名、禁止 IP / 保留后缀 / 非标准端口 / 内嵌凭据，并按 `max`（默认 4、上限 8）与 `includeSubdomains` 生效；
+- **动态域名持久化与展示**：已注册动态域名按策略指纹写入 `modules/.dynamic-hosts/<id>.json`（清单策略变更自动失效、卸载同步清理），模块页展示权限声明、安全警示与当前生效域名；
+- **全版本重定向逐跳校验加固**：`host.fetch / fetchText / resolveRedirects` 统一校验请求与每一跳重定向（静态 `hosts` 或已激活动态域名），跨站重定向自动剥离 `Authorization / Cookie / Proxy-Authorization / X-Preview-Token`，未开启 `followRedirects` 时仅允许同站跳转；
+- **`noRedirect` 与动态域名导航发现**（仅 `api >= 2`）：`host.fetch({ noRedirect: true })` 可将 3xx 原样返回；`discovered` 模式自动从 `Location`、最终地址与文本/JSON/JS/XML 响应体中收集公网候选域名；
+- **在线商店 api v2 兼容与镜像竞速**（上游 `ed104a3d` / `528ae30a`）：索引同时接受 `api: 1/2`，同模块多条目按接口版本高优先、语义版本新优先去重；镜像改为「首镜像先发 + 250ms 阶梯追加」竞速，首个成功即返回（实测 `泰圈 taiquan` api:2 安装 / 浏览 / 详情 / 取流全链路通过）；
+- **追剧主动刷新与分季提醒**（上游 `317e6974` / `13df39d8`）：追剧页新增原生下拉刷新与按站源筛选的「查更新」，检查时穿透模块自建的 `detail/seasons/book` 缓存；首次建立分季基线不误报，后续新增季标红提示；
+- **WebDAV 跨主机 302 与 gzip 修复**（上游 `bec3088e`）：同步下载支持 Alist 等网盘网关的跨主机 302（读请求最多 5 跳、跨主机剥离 `Authorization / If-None-Match`），写请求禁止跨主机跳转；WebDAV 与媒体代理统一发送 `Accept-Encoding: identity`，避免压缩头透传导致解析失败；
+- **剧集下架提示**（上游 `261c817b`）：模块抛出 `sourceUnavailable` 时详情页提示「剧集已下架或不存在」并隐藏无效重试；
+- **播放列表重写缓存**（上游 `528ae30a`）：本地代理按 `过滤 HLS 插播广告` 开关状态缓存重写结果，同一会话不重复解析；最近搜索上限由 15 条提升至 100 条。
+
 ### v1.0.6
 - **版本同步与打包发布**：对齐当前运行环境实测校验结果，更新发布包 `dist/小果影视.zip` 与版本元数据至 `1.0.6`（配合站源仓库最新模块如野果 `v1.0.2` 与免费专区兼容使用）。
 
