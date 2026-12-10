@@ -17,12 +17,12 @@ import {
 import { moduleManager } from "../core/moduleManager"
 import { appStore } from "../core/store"
 import { streamProxy } from "../core/streamProxy"
-import { coverUrlOf, displayTitle, type FollowEntry } from "../core/types"
+import { coverUrlOf, displayTitle, type FollowGroup } from "../core/types"
 import { DetailView } from "./DetailView"
 import { HistoryView } from "./HistoryView"
 
 export function FollowView() {
-  const [follows, setFollows] = useState<FollowEntry[]>(appStore.follows)
+  const [groups, setGroups] = useState<FollowGroup[]>(() => appStore.groupedFollows())
   const [sourceFilter, setSourceFilter] = useState<string>("all")
   const [checking, setChecking] = useState(false)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
@@ -30,19 +30,18 @@ export function FollowView() {
 
   useEffect(() => {
     return appStore.subscribe(() => {
-      setFollows(appStore.follows)
+      setGroups(appStore.groupedFollows())
       setBlurMode(appStore.settings.coverBlurMode)
     })
   }, [])
 
-  const sources = Array.from(
-    new Set(follows.map((f) => f.drama.source || f.drama.id.split(":")[0]))
-  )
+  const sourceOf = (group: FollowGroup) => group.display.source || group.display.id.split(":")[0]
 
-  const filtered =
-    sourceFilter === "all"
-      ? follows
-      : follows.filter((f) => (f.drama.source || f.drama.id.split(":")[0]) === sourceFilter)
+  const sources = Array.from(new Set(groups.map(sourceOf)))
+
+  const filtered = sourceFilter === "all" ? groups : groups.filter((group) => sourceOf(group) === sourceFilter)
+
+  const seasonTotal = filtered.reduce((sum, group) => sum + (group.seasonCount > 1 ? group.seasonCount : 0), 0)
 
   const runCheckUpdates = async () => {
     if (checking) return
@@ -81,7 +80,7 @@ export function FollowView() {
             <Button
               title={checking ? "检查中" : "查更新"}
               systemImage="arrow.triangle.2.circlepath"
-              disabled={checking || follows.length === 0}
+              disabled={checking || groups.length === 0}
               action={() => void runCheckUpdates()}
             />
           ),
@@ -131,23 +130,46 @@ export function FollowView() {
             </VStack>
           </Section>
         ) : (
-          <Section header={<Text>{`共 ${filtered.length} 部`}</Text>}>
-            {filtered.map((entry) => {
-              const sid = entry.drama.source || entry.drama.id.split(":")[0]
+          <Section
+            header={
+              <Text>
+                {`共 ${filtered.length} 部${seasonTotal > 0 ? ` · ${seasonTotal} 季` : ""}`}
+              </Text>
+            }
+          >
+            {filtered.map((group) => {
+              const sid = sourceOf(group)
               const mod = moduleManager.getModule(sid)
-              const cover = streamProxy.imageUrlFor(coverUrlOf(entry.drama), sid)
+              const cover = streamProxy.imageUrlFor(coverUrlOf(group.display), sid)
               const blurred = blurMode === "all" || (blurMode === "adult" && !!mod?.manifest.adult)
+              const followedIds = new Set(group.dramas.map((entry) => entry.drama.id))
+              const episodeCount = group.dramas[0]?.latestEpisodeCount
+              const seasonLabel =
+                group.seasonCount > 1
+                  ? `${group.watchingSeason ? `在看 S${group.watchingSeason} · ` : ""}共 ${group.seasonCount} 季`
+                  : episodeCount
+                    ? `共 ${episodeCount} 集`
+                    : ""
               return (
                 <NavigationLink
-                  key={entry.drama.id}
-                  destination={<DetailView initialDrama={entry.drama} />}
+                  key={group.key}
+                  destination={<DetailView initialDrama={group.display} />}
                   trailingSwipeActions={{
                     actions: [
+                      ...(group.hasUpdate
+                        ? [
+                            <Button
+                              key="read"
+                              title="清除更新"
+                              action={() => appStore.markFollowSeriesRead(followedIds)}
+                            />,
+                          ]
+                        : []),
                       <Button
                         key="unfollow"
-                        title="取消追剧"
+                        title={group.seasonCount > 1 ? "取消整系列" : "取消追剧"}
                         role="destructive"
-                        action={() => appStore.removeFollows(new Set([entry.drama.id]))}
+                        action={() => appStore.removeFollowSeries(followedIds)}
                       />,
                     ],
                   }}
@@ -171,17 +193,17 @@ export function FollowView() {
                     )}
                     <VStack alignment="leading" spacing={4}>
                       <Text font={15} bold lineLimit={1}>
-                        {displayTitle(entry.drama)}
+                        {displayTitle(group.display)}
                       </Text>
                       <Text font={12} foregroundStyle="secondaryLabel">
                         {mod?.manifest.name || sid}
-                        {entry.latestEpisodeCount ? ` · 共 ${entry.latestEpisodeCount} 集` : ""}
+                        {seasonLabel ? ` · ${seasonLabel}` : ""}
                       </Text>
-                      {entry.hasUpdate ? (
+                      {group.hasUpdate ? (
                         <Text font={12} foregroundStyle="systemRed" bold>
-                          {entry.newSeasonCount
-                            ? `有新一季 +${entry.newSeasonCount} 季`
-                            : `有更新 +${entry.updatedCount || 1} 集`}
+                          {group.newSeasonCount
+                            ? `有新一季 +${group.newSeasonCount} 季`
+                            : `有更新 +${group.updatedCount || 1} 集`}
                         </Text>
                       ) : null}
                     </VStack>

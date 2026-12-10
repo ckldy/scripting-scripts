@@ -197,6 +197,20 @@ export function ExploreView() {
           </VStack>
         ) : (
           <VStack alignment="leading" spacing={14} padding={16}>
+            {appStore.incognitoActive() ? (
+              <HStack
+                spacing={8}
+                padding={{ horizontal: 10, vertical: 8 }}
+                background={{ style: "secondarySystemFill", shape: { type: "rect", cornerRadius: 8 } }}
+              >
+                <Image systemName="eyeglasses" font={13} foregroundStyle="systemOrange" />
+                <Text font={12} foregroundStyle="secondaryLabel">
+                  {appStore.isIncognito(currentMod.id)
+                    ? "无痕浏览已生效：不记录观看记录与搜索历史"
+                    : "无痕浏览已开启（仅限制级）：当前站源不在拦截范围"}
+                </Text>
+              </HStack>
+            ) : null}
             {categories.length > 0 || rankings.length > 0 ? (
               <ScrollView axes="horizontal" scrollIndicator="hidden">
                 <HStack spacing={8}>

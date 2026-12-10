@@ -6,6 +6,7 @@ import {
   Menu,
   Navigation,
   NavigationStack,
+  Picker,
   ProgressView,
   ScrollView,
   Section,
@@ -25,6 +26,7 @@ import { appStore } from "../core/store"
 import { streamProxy } from "../core/streamProxy"
 import { displayTitle, episodeNumberOf, type Chapter, type Drama, type MediaResult, type PlayerDecodeMode } from "../core/types"
 import { AccountLoginView } from "./AccountLoginView"
+import { DanmakuSettingsSection, applyDanmakuSettings } from "./DanmakuSettingsView"
 
 export interface PlayerViewProps {
   drama: Drama
@@ -183,6 +185,7 @@ export function PlayerView({
   const [variants, setVariants] = useState<MediaResult[]>([])
   const [activeVariantIdx, setActiveVariantIdx] = useState(0)
   const [showEpisodesSheet, setShowEpisodesSheet] = useState(false)
+  const [sheetTab, setSheetTab] = useState<"episodes" | "danmaku">("episodes")
   const [reloadNonce, setReloadNonce] = useState(0)
 
   const controller = useMemo(() => new VideoPlaybackController(), [])
@@ -463,6 +466,7 @@ export function PlayerView({
         setMediaSummary(candidates.length > 1 ? `线路 ${openedIdx + 1}/${candidates.length}${summary ? ` · ${summary}` : ""}` : summary)
         controller.playbackRate = rate
         controller.danmakuEnabled = danmakuOn
+        applyDanmakuSettings(controller)
         if (danmakuOn && moduleManager.hasCapability(sourceId, "danmaku")) {
           moduleManager
             .danmaku(sourceId, drama, currentChapter, currentIndex + 1, chapters.length)
@@ -565,6 +569,14 @@ export function PlayerView({
                 }}
               />
               <Button
+                title="弹幕设置"
+                systemImage="textformat.size"
+                action={() => {
+                  setSheetTab("danmaku")
+                  setShowEpisodesSheet(true)
+                }}
+              />
+              <Button
                 title="画中画"
                 systemImage="pip.enter"
                 action={() => {
@@ -580,7 +592,7 @@ export function PlayerView({
           content: (
             <NavigationStack>
               <List
-                navigationTitle={`选集 (${chapters.length})`}
+                navigationTitle={sheetTab === "episodes" ? `选集 (${chapters.length})` : "弹幕设置"}
                 navigationBarTitleDisplayMode="inline"
                 toolbar={{
                   cancellationAction: (
@@ -588,6 +600,19 @@ export function PlayerView({
                   ),
                 }}
               >
+                <Section>
+                  <Picker
+                    title="视图"
+                    value={sheetTab}
+                    onChanged={(v: string) => setSheetTab(v === "danmaku" ? "danmaku" : "episodes")}
+                    pickerStyle="segmented"
+                  >
+                    <Text tag="episodes">选集</Text>
+                    <Text tag="danmaku">弹幕</Text>
+                  </Picker>
+                </Section>
+                {sheetTab === "danmaku" ? <DanmakuSettingsSection controller={controller} /> : null}
+                {sheetTab === "episodes" ? (
                 <Section>
                   {chapters.map((ch, idx) => (
                     <Button
@@ -622,6 +647,7 @@ export function PlayerView({
                     </Button>
                   ))}
                 </Section>
+                ) : null}
               </List>
             </NavigationStack>
           ),

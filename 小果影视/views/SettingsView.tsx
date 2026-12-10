@@ -14,7 +14,8 @@ import {
   useState,
 } from "scripting"
 import { appStore } from "../core/store"
-import type { CoverBlurMode, DiagnosticEntry, PlayerDecodeMode } from "../core/types"
+import type { CoverBlurMode, DiagnosticEntry, IncognitoMode, PlayerDecodeMode } from "../core/types"
+import { DanmakuSettingsSection } from "./DanmakuSettingsView"
 
 const RATES = [0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -103,6 +104,18 @@ export function SettingsView() {
           <Text tag="adult">仅限制级站源</Text>
           <Text tag="all">全部封面</Text>
         </Picker>
+        <Picker
+          title="无痕浏览"
+          value={settings.incognitoMode}
+          onChanged={(v: string) => appStore.updateSettings({ incognitoMode: v as IncognitoMode })}
+        >
+          <Text tag="off">关闭</Text>
+          <Text tag="adult">仅限制级站源</Text>
+          <Text tag="all">全部站源</Text>
+        </Picker>
+        <Text font={11} foregroundStyle="tertiaryLabel">
+          开启后命中的站源不写入观看记录与搜索历史，也不清除追剧更新标记。
+        </Text>
       </Section>
 
       <Section header={<Text>播放设置</Text>}>
@@ -132,16 +145,13 @@ export function SettingsView() {
           onChanged={(v) => appStore.updateSettings({ autoNextEpisode: v })}
         />
         <Toggle
-          title="默认开启弹幕"
-          value={settings.danmakuEnabled}
-          onChanged={(v) => appStore.updateSettings({ danmakuEnabled: v })}
-        />
-        <Toggle
           title="过滤 HLS 插播广告"
           value={settings.filterHlsAds}
           onChanged={(v) => appStore.updateSettings({ filterHlsAds: v })}
         />
       </Section>
+
+      <DanmakuSettingsSection />
 
       <Section
         header={<Text>WebDAV 云同步（密码存 Keychain）</Text>}

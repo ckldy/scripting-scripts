@@ -7,6 +7,8 @@ import {
   type DiagnosticEntry,
   type Drama,
   type FollowEntry,
+  type FollowGroup,
+  type FollowSeasonRef,
   type WatchEntry,
   type WebDavConfig,
   sourceIdOf,
@@ -25,6 +27,11 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultPlaybackRate: 1.0,
   autoNextEpisode: true,
   danmakuEnabled: true,
+  danmakuOpacity: 1.0,
+  danmakuSpeed: 1.0,
+  danmakuArea: 1.0,
+  danmakuBlockedWords: "",
+  incognitoMode: "off",
   filterHlsAds: true,
   playerDecodeMode: "hardware4k",
   termsAcceptedVersion: 0,
@@ -164,8 +171,24 @@ export class AppStore {
   addRecentSearch(query: string): void {
     const q = query.trim()
     if (!q) return
+    // 无痕浏览下不写入搜索历史
+    if (this.settings.incognitoMode !== "off") return
     const next = [q, ...this.settings.recentSearches.filter((x) => x !== q)].slice(0, 100)
     this.updateSettings({ recentSearches: next })
+  }
+
+  /** 当前站源（或全局）是否命中无痕浏览 */
+  isIncognito(sourceId?: string): boolean {
+    const mode = this.settings.incognitoMode
+    if (mode === "all") return true
+    if (mode !== "adult") return false
+    if (!sourceId) return false
+    return Boolean(moduleManager.getModule(sourceId)?.manifest.adult)
+  }
+
+  /** 无痕浏览是否对任意内容生效（用于设置页与首页提示） */
+  incognitoActive(): boolean {
+    return this.settings.incognitoMode !== "off"
   }
 
   clearRecentSearches(): void {
@@ -254,6 +277,22 @@ export class AppStore {
           try {
             const seasons = await moduleManager.seasons(modId, sourceId)
             const ids = seasons.map((season) => season.drama?.id || "").filter((id) => id.length > 0)
+            const catalog: FollowSeasonRef[] = []
+            const seenSeasonIds = new Set<string>()
+            for (const season of seasons) {
+              const id = season?.drama?.id || ""
+              const number = Number(season?.number)
+              if (!id || !Number.isFinite(number) || number < 1 || seenSeasonIds.has(id)) continue
+              seenSeasonIds.add(id)
+              catalog.push({
+                id,
+                number,
+                title: String(season.drama.title || season.drama.name || "").trim().slice(0, 300),
+              })
+            }
+            if (catalog.length > 0) {
+              entry.seriesCatalog = catalog.sort((a, b) => a.number - b.number).slice(0, 200)
+            }
             if (ids.length > 0) {
               const known = item.knownSeasonIds || []
               if (!item.seasonsSeeded) {
@@ -292,6 +331,116 @@ export class AppStore {
     return { checked, updated: updatedTotal, failed }
   }
 
+  /**
+   * 追剧分组：同源且分季目录互相包含的条目合并为一张系列卡片。
+   * `display` 优先选最近观看的一季，否则取最早追剧的条目。
+   */
+  groupedFollows(): FollowGroup[] {
+    const follows = this.follows
+    if (follows.length === 0) return []
+    const parent = new Map<string, string>()
+    for (const item of follows) parent.set(item.drama.id, item.drama.id)
+    const find = (id: string): string => {
+      const next = parent.get(id) ?? id
+      if (next === id) return id
+      const root = find(next)
+      parent.set(id, root)
+      return root
+    }
+    const union = (a: string, b: string): void => {
+      if (!parent.has(a) || !parent.has(b)) return
+      const ra = find(a)
+      const rb = find(b)
+      if (ra !== rb) parent.set(rb, ra)
+    }
+
+    const catalogs = new Map<string, FollowSeasonRef[]>()
+    for (const item of follows) {
+      const catalog = (item.seriesCatalog || []).filter((ref) => ref && ref.id && Number.isFinite(ref.number))
+      if (catalog.length < 2) continue
+      if (!catalog.some((ref) => ref.id === item.drama.id)) continue
+      catalogs.set(item.drama.id, catalog)
+      for (const ref of catalog) union(item.drama.id, ref.id)
+    }
+
+    const buckets = new Map<string, FollowEntry[]>()
+    for (const item of follows) {
+      const root = find(item.drama.id)
+      const list = buckets.get(root) ?? []
+      list.push(item)
+      buckets.set(root, list)
+    }
+
+    const groups: FollowGroup[] = []
+    for (const [root, list] of buckets) {
+      const merged: FollowSeasonRef[] = []
+      const seen = new Set<string>()
+      for (const item of list) {
+        for (const ref of item.seriesCatalog || []) {
+          if (!ref || !ref.id || seen.has(ref.id)) continue
+          seen.add(ref.id)
+          merged.push(ref)
+        }
+      }
+      merged.sort((a, b) => a.number - b.number)
+
+      let display = list[0].drama
+      let watchingSeason: number | undefined
+      if (merged.length >= 2) {
+        let latestAt = -1
+        let latestId = ""
+        for (const ref of merged) {
+          const watch = this.lastWatchFor(ref.id)
+          if (!watch) continue
+          if (watch.updatedAt > latestAt) {
+            latestAt = watch.updatedAt
+            latestId = ref.id
+          }
+        }
+        if (latestId) {
+          display = list.find((item) => item.drama.id === latestId)?.drama ?? display
+        }
+        watchingSeason = merged.find((ref) => ref.id === display.id)?.number
+      }
+
+      groups.push({
+        key: root,
+        display,
+        dramas: list,
+        seasonCount: merged.length >= 2 ? merged.length : 0,
+        watchingSeason,
+        hasUpdate: list.some((item) => item.hasUpdate),
+        updatedCount: list.reduce((sum, item) => sum + (item.updatedCount || 0), 0),
+        newSeasonCount: list.reduce((sum, item) => sum + (item.newSeasonCount || 0), 0),
+      })
+    }
+    groups.sort(
+      (a, b) =>
+        Number(b.hasUpdate) - Number(a.hasUpdate) || b.dramas[0].followedAt - a.dramas[0].followedAt
+    )
+    return groups
+  }
+
+  /** 批量清除整系列的更新标记 */
+  markFollowSeriesRead(dramaIds: Set<string>): void {
+    if (dramaIds.size === 0) return
+    let changed = false
+    this.follows = this.follows.map((item) => {
+      if (!dramaIds.has(item.drama.id) || !item.hasUpdate) return item
+      changed = true
+      return { ...item, hasUpdate: false, updatedCount: 0, newSeasonCount: 0 }
+    })
+    if (changed) {
+      Storage.set(FOLLOWS_KEY, this.follows)
+      this.emit()
+    }
+  }
+
+  /** 取消整系列追剧 */
+  removeFollowSeries(dramaIds: Set<string>): void {
+    this.removeFollows(dramaIds)
+  }
+
   clearFollowUpdateBadge(dramaId: string): void {
     let changed = false
     this.follows = this.follows.map((f) => {
@@ -308,6 +457,9 @@ export class AppStore {
   }
 
   recordWatch(entry: WatchEntry): void {
+    const sourceId = entry.drama.source || entry.drama.id.split(":")[0]
+    // 无痕浏览：不写观看记录、也不清除追剧更新标记
+    if (this.isIncognito(sourceId)) return
     const filtered = this.history.filter((h) => h.drama.id !== entry.drama.id)
     this.history = [entry, ...filtered].slice(0, 300)
     Storage.set(HISTORY_KEY, this.history)

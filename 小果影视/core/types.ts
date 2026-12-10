@@ -203,6 +203,12 @@ export interface DramaSeason {
   drama: Drama
 }
 
+export interface FollowSeasonRef {
+  id: string
+  number: number
+  title: string
+}
+
 export interface FollowEntry {
   drama: Drama
   followedAt: number
@@ -213,10 +219,24 @@ export interface FollowEntry {
   knownSeasonIds?: string[]
   seasonsSeeded?: boolean
   newSeasonCount?: number
+  seriesCatalog?: FollowSeasonRef[]
+  watchingSeason?: number
+}
+
+export interface FollowGroup {
+  key: string
+  display: Drama
+  dramas: FollowEntry[]
+  seasonCount: number
+  watchingSeason?: number
+  hasUpdate: boolean
+  updatedCount: number
+  newSeasonCount: number
 }
 
 export type CoverBlurMode = "off" | "adult" | "all"
 export type PlayerDecodeMode = "hardware4k" | "auto" | "system"
+export type IncognitoMode = "off" | "adult" | "all"
 
 export interface AppSettings {
   coverBlurMode: CoverBlurMode
@@ -224,6 +244,11 @@ export interface AppSettings {
   defaultPlaybackRate: number
   autoNextEpisode: boolean
   danmakuEnabled: boolean
+  danmakuOpacity: number
+  danmakuSpeed: number
+  danmakuArea: number
+  danmakuBlockedWords: string
+  incognitoMode: IncognitoMode
   filterHlsAds: boolean
   playerDecodeMode: PlayerDecodeMode
   termsAcceptedVersion: number
