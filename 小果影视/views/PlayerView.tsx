@@ -12,6 +12,7 @@ import {
   Section,
   Spacer,
   Text,
+  Toggle,
   VStack,
   VideoPlaybackPlayer,
   fetch,
@@ -24,7 +25,7 @@ import { moduleManager } from "../core/moduleManager"
 import { validateExternalHttpUrl } from "../core/security"
 import { appStore } from "../core/store"
 import { streamProxy } from "../core/streamProxy"
-import { displayTitle, episodeNumberOf, type Chapter, type Drama, type MediaResult, type PlayerDecodeMode } from "../core/types"
+import { displayTitle, episodeNumberOf, type Chapter, type Drama, type MediaResult, type PlayerDecodeMode, type VideoGravityMode } from "../core/types"
 import { AccountLoginView } from "./AccountLoginView"
 import { DanmakuSettingsSection, applyDanmakuSettings } from "./DanmakuSettingsView"
 
@@ -35,7 +36,18 @@ export interface PlayerViewProps {
   initialPositionSec?: number
 }
 
-const PLAYBACK_RATES = [0.75, 1.0, 1.25, 1.5, 2.0]
+const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0]
+
+const GRAVITY_LABELS: Record<VideoGravityMode, string> = {
+  resizeAspect: "适应",
+  resizeAspectFill: "填充",
+  resize: "拉伸",
+}
+
+const VOLUME_PRESETS = [0, 0.2, 0.4, 0.6, 0.8, 1]
+const ZOOM_PRESETS = [1, 1.25, 1.5, 2]
+const SKIP_PRESETS = [0, 15, 30, 45, 60, 90]
+const SLEEP_PRESETS = [0, 15, 30, 60, 90]
 
 const DECODE_MODE_LABELS: Record<PlayerDecodeMode, string> = {
   hardware4k: "优先硬解 4K",
@@ -185,7 +197,23 @@ export function PlayerView({
   const [variants, setVariants] = useState<MediaResult[]>([])
   const [activeVariantIdx, setActiveVariantIdx] = useState(0)
   const [showEpisodesSheet, setShowEpisodesSheet] = useState(false)
-  const [sheetTab, setSheetTab] = useState<"episodes" | "danmaku">("episodes")
+  const [sheetTab, setSheetTab] = useState<"episodes" | "danmaku" | "playback">("episodes")
+  const [volume, setVolume] = useState(appStore.settings.playerVolume ?? 1)
+  const [muted, setMuted] = useState(appStore.settings.playerMuted ?? false)
+  const [gravity, setGravity] = useState<VideoGravityMode>(appStore.settings.videoGravity || "resizeAspect")
+  const [mirrored, setMirrored] = useState(appStore.settings.mirrored ?? false)
+  const [zoom, setZoom] = useState(appStore.settings.playerZoom ?? 1)
+  const [loopSingle, setLoopSingle] = useState(appStore.settings.loopSingle ?? false)
+  const [backgroundAudio, setBackgroundAudio] = useState(appStore.settings.backgroundAudio ?? false)
+  const [tracks, setTracks] = useState<readonly VideoPlaybackTrack[]>([])
+  const [subtitleDelay, setSubtitleDelay] = useState(0)
+  const [externalSubtitleName, setExternalSubtitleName] = useState<string | null>(null)
+  const [liveRanges, setLiveRanges] = useState<readonly VideoPlaybackSeekableRange[] | null>(null)
+  const [sleepUntil, setSleepUntil] = useState<number | null>(null)
+  const [countdown, setCountdown] = useState<number | null>(null)
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null)
+  const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const skipRef = useRef({ chapterId: "", introDone: false, outroDone: false })
   const [reloadNonce, setReloadNonce] = useState(0)
 
   const controller = useMemo(() => new VideoPlaybackController(), [])
@@ -228,6 +256,110 @@ export function PlayerView({
     })
   }
 
+  const applyPlaybackSettings = () => {
+    controller.volume = Math.min(Math.max(volume, 0), 1)
+    controller.muted = muted
+    controller.backgroundAudioEnabled = backgroundAudio
+  }
+
+  const applyLoopMode = async () => {
+    try {
+      if (loopSingle && controller.duration && controller.duration > 1) {
+        await controller.setLoopRange({ startTime: 0, endTime: controller.duration })
+      } else {
+        await controller.setLoopRange(null)
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      appStore.addDiagnostic("warn", sourceId, `单集循环设置失败: ${message}`)
+      // 在线流等不支持 A-B 循环的源：自动关闭开关，避免每次起播都重复报错
+      if (loopSingle) {
+        setLoopSingle(false)
+        appStore.updateSettings({ loopSingle: false })
+        setNoticeMsg(`当前播放源不支持单集循环（仅限本地/系统播放）`)
+      }
+    }
+  }
+
+  const refreshTracks = async () => {
+    try {
+      setTracks(await controller.getTracks())
+    } catch {}
+  }
+
+  const pickExternalSubtitle = async () => {
+    try {
+      const files = await DocumentPicker.pickFiles({
+        allowsMultipleSelection: false,
+        types: ["public.text", "public.data"],
+      })
+      if (!files || files.length === 0) return
+      const path = files[0]
+      await controller.loadSubtitleFile(path)
+      setExternalSubtitleName(path.split("/").pop() || "外挂字幕")
+      setNoticeMsg("外挂字幕已加载")
+    } catch (err) {
+      setNoticeMsg(`加载字幕失败: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const captureSnapshot = async () => {
+    try {
+      const image = await controller.snapshot()
+      if (!image) throw new Error("当前画面不可用")
+      await ShareSheet.present([image])
+    } catch (err) {
+      setNoticeMsg(`截图失败: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const goToLive = async () => {
+    try {
+      await controller.seekToLive()
+    } catch (err) {
+      setNoticeMsg(`回到直播失败: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  useEffect(() => {
+    applyPlaybackSettings()
+  }, [volume, muted, backgroundAudio])
+
+  useEffect(() => {
+    void applyLoopMode()
+  }, [loopSingle])
+
+  useEffect(() => {
+    if (sleepUntil === null) return
+    const remaining = sleepUntil - Date.now()
+    const timer = setTimeout(() => {
+      controller.pause()
+      setSleepUntil(null)
+      setNoticeMsg("睡眠定时已到，已暂停播放")
+    }, Math.max(remaining, 0))
+    return () => clearTimeout(timer)
+  }, [sleepUntil])
+
+  useEffect(() => {
+    if (countdown === null) return
+    if (countdown <= 0) {
+      setCountdown(null)
+      manualVariantRef.current = null
+      setCurrentIndex((prev) => Math.min(chapters.length - 1, prev + 1))
+      return
+    }
+    const timer = setTimeout(() => setCountdown((prev) => (prev === null ? null : prev - 1)), 1000)
+    return () => clearTimeout(timer)
+  }, [countdown, chapters.length])
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const ranges = controller.liveSeekableRanges
+      setLiveRanges(ranges && ranges.length > 0 ? ranges.slice() : null)
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [])
+
   useEffect(() => {
     mountedRef.current = true
     const prevOrientations = Device.userConfiguredInterfaceOrientations
@@ -257,17 +389,39 @@ export function PlayerView({
   useEffect(() => {
     const offEnded = controller.on("ended", () => {
       if (!mountedRef.current) return
+      if (loopSingle) return
       if (appStore.settings.autoNextEpisode && currentIndex + 1 < chapters.length) {
-        manualVariantRef.current = null
-        setCurrentIndex((prev) => prev + 1)
+        setCountdown(10)
       }
     })
     const offTime = controller.on("progress", (snapshot) => {
       if (!mountedRef.current || !currentChapter) return
+      const pos = snapshot.position || 0
+      const dur = snapshot.duration || 0
+      if (skipRef.current.chapterId !== currentChapter.id) {
+        skipRef.current = { chapterId: currentChapter.id, introDone: false, outroDone: false }
+      }
+      // 片头跳过：仅在开头附近命中，避免用户回拖时被反复拉走
+      const intro = appStore.settings.skipIntroSec || 0
+      if (intro > 0 && !skipRef.current.introDone && pos >= 1 && pos < intro + 20) {
+        skipRef.current.introDone = true
+        void controller.seek(intro).catch(() => {})
+      }
+      // 片尾跳过：进入尾段直接切下一集，末集暂停
+      const outro = appStore.settings.skipOutroSec || 0
+      if (outro > 0 && dur > outro + 60 && pos >= dur - outro && !skipRef.current.outroDone) {
+        skipRef.current.outroDone = true
+        if (currentIndex + 1 < chapters.length) {
+          manualVariantRef.current = null
+          setCurrentIndex((prev) => Math.min(chapters.length - 1, prev + 1))
+        } else {
+          controller.pause()
+        }
+      }
       const now = Date.now()
       if (now - lastSavedRef.current > 5000) {
         lastSavedRef.current = now
-        saveProgress(currentChapter, currentIndex, snapshot.position || 0, snapshot.duration || 0)
+        saveProgress(currentChapter, currentIndex, pos, dur)
       }
     })
     const offErr = controller.on("error", (err) => {
@@ -466,6 +620,7 @@ export function PlayerView({
         setMediaSummary(candidates.length > 1 ? `线路 ${openedIdx + 1}/${candidates.length}${summary ? ` · ${summary}` : ""}` : summary)
         controller.playbackRate = rate
         controller.danmakuEnabled = danmakuOn
+        applyPlaybackSettings()
         applyDanmakuSettings(controller)
         if (danmakuOn && moduleManager.hasCapability(sourceId, "danmaku")) {
           moduleManager
@@ -479,6 +634,11 @@ export function PlayerView({
         }
 
         await controller.play()
+        await applyLoopMode()
+        setSubtitleDelay(0)
+        controller.subtitleDelay = 0
+        setExternalSubtitleName(null)
+        void refreshTracks()
         saveProgress(currentChapter, currentIndex, startAt, controller.duration || 0)
       } catch (err) {
         if (!cancelled) {
@@ -576,6 +736,77 @@ export function PlayerView({
                   setShowEpisodesSheet(true)
                 }}
               />
+              {tracks.some((t) => t.kind === "audio") ? (
+                <Menu title="音轨" systemImage="waveform">
+                  {tracks
+                    .filter((t) => t.kind === "audio")
+                    .map((track) => (
+                      <Button
+                        key={track.id}
+                        title={`${track.selected ? "✓ " : ""}${track.name || track.language || track.codec || track.id}`}
+                        action={() => {
+                          void controller
+                            .selectAudioTrack(track.id)
+                            .then(() => refreshTracks())
+                            .catch((err) =>
+                              setNoticeMsg(`切换音轨失败: ${err instanceof Error ? err.message : String(err)}`)
+                            )
+                        }}
+                      />
+                    ))}
+                </Menu>
+              ) : null}
+              <Menu title="字幕" systemImage="captions.bubble">
+                <Button
+                  title="关闭字幕"
+                  action={() => {
+                    void controller.selectSubtitleTrack(null).then(() => refreshTracks()).catch(() => {})
+                  }}
+                />
+                {tracks
+                  .filter((t) => t.kind === "subtitle")
+                  .map((track) => (
+                    <Button
+                      key={track.id}
+                      title={`${track.selected ? "✓ " : ""}${track.name || track.language || track.codec || track.id}`}
+                      action={() => {
+                        void controller
+                          .selectSubtitleTrack(track.id)
+                          .then(() => refreshTracks())
+                          .catch((err) =>
+                            setNoticeMsg(`切换字幕失败: ${err instanceof Error ? err.message : String(err)}`)
+                          )
+                      }}
+                    />
+                  ))}
+                <Button title="加载外挂字幕…" systemImage="doc.text" action={() => void pickExternalSubtitle()} />
+                <Button
+                  title="字幕延迟 -0.5s"
+                  action={() => {
+                    const next = Math.max(subtitleDelay - 0.5, -30)
+                    setSubtitleDelay(next)
+                    controller.subtitleDelay = next
+                  }}
+                />
+                <Button
+                  title="字幕延迟 +0.5s"
+                  action={() => {
+                    const next = Math.min(subtitleDelay + 0.5, 30)
+                    setSubtitleDelay(next)
+                    controller.subtitleDelay = next
+                  }}
+                />
+                <Button title="清除外挂字幕" action={() => { controller.clearSubtitles(); setExternalSubtitleName(null) }} />
+              </Menu>
+              <Button
+                title="播放设置"
+                systemImage="slider.horizontal.3"
+                action={() => {
+                  setSheetTab("playback")
+                  setShowEpisodesSheet(true)
+                }}
+              />
+              <Button title="截图" systemImage="camera" action={() => void captureSnapshot()} />
               <Button
                 title="画中画"
                 systemImage="pip.enter"
@@ -592,7 +823,13 @@ export function PlayerView({
           content: (
             <NavigationStack>
               <List
-                navigationTitle={sheetTab === "episodes" ? `选集 (${chapters.length})` : "弹幕设置"}
+                navigationTitle={
+                  sheetTab === "episodes"
+                    ? `选集 (${chapters.length})`
+                    : sheetTab === "danmaku"
+                      ? "弹幕设置"
+                      : "播放设置"
+                }
                 navigationBarTitleDisplayMode="inline"
                 toolbar={{
                   cancellationAction: (
@@ -604,14 +841,166 @@ export function PlayerView({
                   <Picker
                     title="视图"
                     value={sheetTab}
-                    onChanged={(v: string) => setSheetTab(v === "danmaku" ? "danmaku" : "episodes")}
+                    onChanged={(v: string) =>
+                      setSheetTab(v === "danmaku" ? "danmaku" : v === "playback" ? "playback" : "episodes")
+                    }
                     pickerStyle="segmented"
                   >
                     <Text tag="episodes">选集</Text>
                     <Text tag="danmaku">弹幕</Text>
+                    <Text tag="playback">播放</Text>
                   </Picker>
                 </Section>
                 {sheetTab === "danmaku" ? <DanmakuSettingsSection controller={controller} /> : null}
+                {sheetTab === "playback" ? (
+                  <>
+                    <Section header={<Text>声音</Text>}>
+                      <Picker
+                        title="音量"
+                        value={String(volume)}
+                        onChanged={(v: string) => {
+                          const next = Number(v)
+                          setVolume(next)
+                          appStore.updateSettings({ playerVolume: next })
+                        }}
+                      >
+                        {VOLUME_PRESETS.map((value) => (
+                          <Text key={value} tag={String(value)}>
+                            {`${Math.round(value * 100)}%`}
+                          </Text>
+                        ))}
+                      </Picker>
+                      <Toggle
+                        title="静音"
+                        value={muted}
+                        onChanged={(v) => {
+                          setMuted(v)
+                          appStore.updateSettings({ playerMuted: v })
+                        }}
+                      />
+                      <Toggle
+                        title="后台音频"
+                        value={backgroundAudio}
+                        onChanged={(v) => {
+                          setBackgroundAudio(v)
+                          appStore.updateSettings({ backgroundAudio: v })
+                        }}
+                      />
+                    </Section>
+                    <Section header={<Text>画面</Text>}>
+                      <Picker
+                        title="画面模式"
+                        value={gravity}
+                        onChanged={(v: string) => {
+                          const next = v as VideoGravityMode
+                          setGravity(next)
+                          appStore.updateSettings({ videoGravity: next })
+                        }}
+                      >
+                        {(["resizeAspect", "resizeAspectFill", "resize"] as VideoGravityMode[]).map((mode) => (
+                          <Text key={mode} tag={mode}>
+                            {GRAVITY_LABELS[mode]}
+                          </Text>
+                        ))}
+                      </Picker>
+                      <Toggle
+                        title="水平镜像"
+                        value={mirrored}
+                        onChanged={(v) => {
+                          setMirrored(v)
+                          appStore.updateSettings({ mirrored: v })
+                        }}
+                      />
+                      <Picker
+                        title="缩放"
+                        value={String(zoom)}
+                        onChanged={(v: string) => {
+                          const next = Number(v)
+                          setZoom(next)
+                          appStore.updateSettings({ playerZoom: next })
+                        }}
+                      >
+                        {ZOOM_PRESETS.map((value) => (
+                          <Text key={value} tag={String(value)}>
+                            {`${value}x`}
+                          </Text>
+                        ))}
+                      </Picker>
+                      <Toggle
+                        title="单集循环"
+                        value={loopSingle}
+                        onChanged={(v) => {
+                          setLoopSingle(v)
+                          appStore.updateSettings({ loopSingle: v })
+                        }}
+                      />
+                    </Section>
+                    <Section header={<Text>跳过与定时</Text>}>
+                      <Picker
+                        title="跳过片头"
+                        value={String(appStore.settings.skipIntroSec || 0)}
+                        onChanged={(v: string) => appStore.updateSettings({ skipIntroSec: Number(v) })}
+                      >
+                        {SKIP_PRESETS.map((value) => (
+                          <Text key={value} tag={String(value)}>
+                            {value === 0 ? "关闭" : `${value} 秒`}
+                          </Text>
+                        ))}
+                      </Picker>
+                      <Picker
+                        title="跳过片尾"
+                        value={String(appStore.settings.skipOutroSec || 0)}
+                        onChanged={(v: string) => appStore.updateSettings({ skipOutroSec: Number(v) })}
+                      >
+                        {SKIP_PRESETS.map((value) => (
+                          <Text key={value} tag={String(value)}>
+                            {value === 0 ? "关闭" : `${value} 秒`}
+                          </Text>
+                        ))}
+                      </Picker>
+                      <HStack spacing={8}>
+                        <Text font={13}>睡眠定时</Text>
+                        <Spacer />
+                        {SLEEP_PRESETS.map((minutes) => (
+                          <Button
+                            key={minutes}
+                            title={minutes === 0 ? "关闭" : `${minutes}分`}
+                            controlSize="small"
+                            buttonStyle={
+                              (minutes === 0 && sleepUntil === null) ||
+                              (sleepUntil !== null && Math.round((sleepUntil - Date.now()) / 60000) === minutes)
+                                ? "borderedProminent"
+                                : "bordered"
+                            }
+                            action={() =>
+                              setSleepUntil(minutes === 0 ? null : Date.now() + minutes * 60000)
+                            }
+                          />
+                        ))}
+                      </HStack>
+                    </Section>
+                    <Section header={<Text>字幕</Text>}>
+                      <Text font={12} foregroundStyle="secondaryLabel">
+                        {externalSubtitleName ? `外挂字幕: ${externalSubtitleName}` : "未加载外挂字幕"}
+                      </Text>
+                      <Text font={12} foregroundStyle="secondaryLabel">
+                        {`字幕延迟: ${subtitleDelay.toFixed(1)} 秒`}
+                      </Text>
+                      <HStack spacing={10}>
+                        <Button title="加载外挂字幕" controlSize="small" action={() => void pickExternalSubtitle()} />
+                        <Button
+                          title="清除"
+                          controlSize="small"
+                          role="destructive"
+                          action={() => {
+                            controller.clearSubtitles()
+                            setExternalSubtitleName(null)
+                          }}
+                        />
+                      </HStack>
+                    </Section>
+                  </>
+                ) : null}
                 {sheetTab === "episodes" ? (
                 <Section>
                   {chapters.map((ch, idx) => (
@@ -714,7 +1103,9 @@ export function PlayerView({
               language="zh"
               gestures={true}
               showFullscreenButton={true}
-              videoGravity="resizeAspect"
+              videoGravity={gravity}
+              mirrored={mirrored}
+              zoom={zoom}
               frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
             />
           )}
@@ -739,6 +1130,34 @@ export function PlayerView({
           </HStack>
         ) : null}
 
+        {noticeMsg ? (
+          <HStack spacing={10} padding={{ horizontal: 16, vertical: 6 }}>
+            <Text font={12} foregroundStyle="systemOrange" lineLimit={2}>
+              {noticeMsg}
+            </Text>
+            <Spacer />
+            <Button title="关闭" controlSize="small" action={() => setNoticeMsg(null)} />
+          </HStack>
+        ) : null}
+
+        {countdown !== null ? (
+          <HStack
+            spacing={10}
+            padding={{ horizontal: 16, vertical: 8 }}
+            background={{ style: "secondarySystemFill", shape: { type: "rect", cornerRadius: 10 } }}
+          >
+            <Text font={13}>{`${countdown} 秒后播放下一集`}</Text>
+            <Spacer />
+            <Button title="取消" controlSize="small" action={() => setCountdown(null)} />
+            <Button
+              title="立即播放"
+              controlSize="small"
+              buttonStyle="borderedProminent"
+              action={() => setCountdown(0)}
+            />
+          </HStack>
+        ) : null}
+
         <HStack spacing={12} padding={{ horizontal: 16, vertical: 10 }}>
           <Button
             title="上一集"
@@ -755,6 +1174,14 @@ export function PlayerView({
             systemImage="list.bullet"
             action={() => setShowEpisodesSheet(true)}
           />
+          {liveRanges ? (
+            <Button
+              title="回到直播"
+              systemImage="dot.radiowaves.left.and.right"
+              buttonStyle="bordered"
+              action={() => void goToLive()}
+            />
+          ) : null}
           <Spacer />
           <Button
             title="下一集"

@@ -18,6 +18,7 @@ import type { CoverBlurMode, DiagnosticEntry, IncognitoMode, PlayerDecodeMode } 
 import { DanmakuSettingsSection } from "./DanmakuSettingsView"
 
 const RATES = [0.75, 1.0, 1.25, 1.5, 2.0]
+const SKIP_PRESETS = [0, 15, 30, 45, 60, 90]
 
 export function SettingsView() {
   const [settings, setSettings] = useState(appStore.settings)
@@ -148,6 +149,38 @@ export function SettingsView() {
           title="过滤 HLS 插播广告"
           value={settings.filterHlsAds}
           onChanged={(v) => appStore.updateSettings({ filterHlsAds: v })}
+        />
+        <Picker
+          title="跳过片头"
+          value={String(settings.skipIntroSec || 0)}
+          onChanged={(v: string) => appStore.updateSettings({ skipIntroSec: Number(v) })}
+        >
+          {SKIP_PRESETS.map((value) => (
+            <Text key={value} tag={String(value)}>
+              {value === 0 ? "关闭" : `${value} 秒`}
+            </Text>
+          ))}
+        </Picker>
+        <Picker
+          title="跳过片尾"
+          value={String(settings.skipOutroSec || 0)}
+          onChanged={(v: string) => appStore.updateSettings({ skipOutroSec: Number(v) })}
+        >
+          {SKIP_PRESETS.map((value) => (
+            <Text key={value} tag={String(value)}>
+              {value === 0 ? "关闭" : `${value} 秒`}
+            </Text>
+          ))}
+        </Picker>
+        <Toggle
+          title="后台音频播放"
+          value={settings.backgroundAudio}
+          onChanged={(v) => appStore.updateSettings({ backgroundAudio: v })}
+        />
+        <Toggle
+          title="单集循环"
+          value={settings.loopSingle}
+          onChanged={(v) => appStore.updateSettings({ loopSingle: v })}
         />
       </Section>
 

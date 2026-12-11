@@ -245,6 +245,7 @@ export interface FollowGroup {
 export type CoverBlurMode = "off" | "adult" | "all"
 export type PlayerDecodeMode = "hardware4k" | "auto" | "system"
 export type IncognitoMode = "off" | "adult" | "all"
+export type VideoGravityMode = "resizeAspect" | "resizeAspectFill" | "resize"
 
 export interface AppSettings {
   coverBlurMode: CoverBlurMode
@@ -259,6 +260,15 @@ export interface AppSettings {
   incognitoMode: IncognitoMode
   filterHlsAds: boolean
   playerDecodeMode: PlayerDecodeMode
+  playerVolume: number
+  playerMuted: boolean
+  videoGravity: VideoGravityMode
+  mirrored: boolean
+  playerZoom: number
+  loopSingle: boolean
+  backgroundAudio: boolean
+  skipIntroSec: number
+  skipOutroSec: number
   termsAcceptedVersion: number
   activeSourceId: string
   recentSearches: string[]
