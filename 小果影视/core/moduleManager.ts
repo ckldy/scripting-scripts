@@ -8,6 +8,7 @@ import { dynamicHostPolicyFingerprint, validateDynamicHostsManifest } from "./dy
 import { hostMatchesAllowlist, isValidModuleId, isValidSha256Hex, validateExternalHttpUrl } from "./security"
 import type {
   Category,
+  CoverDecryptRule,
   DanmakuCommentItem,
   DiagnosticEntry,
   Drama,
@@ -801,6 +802,76 @@ export class ModuleManager {
     if (Array.isArray(raw)) return raw
     if (raw && Array.isArray(raw.items)) return raw.items
     return []
+  }
+
+  /**
+   * 获取模块声明的封面解密规则（上游 #348）。
+   * 仅 api >= 2 且声明 coverDecrypt 能力的模块有效，最多 4 条，任意非法则整体回退内置启发式。
+   */
+  async coverDecryptRules(id: string, address: string): Promise<CoverDecryptRule[]> {
+    const mod = this.loaded.get(id)
+    if (!mod || !mod.info.enabled || mod.info.error) return []
+    if (mod.info.manifest.api < 2) return []
+    if (!(mod.info.manifest.capabilities || []).includes("coverDecrypt")) return []
+    const fn = mod.exports.coverDecrypt
+    if (typeof fn !== "function") return []
+    try {
+      const raw = await fn.call(mod.exports, address)
+      const list = Array.isArray(raw) ? raw : raw ? [raw] : []
+      if (list.length === 0 || list.length > 4) return []
+      const rules: CoverDecryptRule[] = []
+      for (const item of list) {
+        const rule = this.normalizeCoverDecryptRule(item)
+        if (!rule) return []
+        rules.push(rule)
+      }
+      return rules
+    } catch (err) {
+      this.onLog?.("warn", id, `封面解密规则获取失败: ${err instanceof Error ? err.message : String(err)}`)
+      return []
+    }
+  }
+
+  private normalizeCoverDecryptRule(raw: unknown): CoverDecryptRule | null {
+    if (!raw || typeof raw !== "object") return null
+    const source = raw as Record<string, unknown>
+    const type = String(source.type ?? "").trim().toLowerCase()
+    const key = String(source.key ?? "").trim()
+    const iv = source.iv == null ? "" : String(source.iv).trim()
+    const padding = source.padding == null ? "" : String(source.padding).trim().toLowerCase()
+    const limit = source.limit == null ? 0 : Number(source.limit)
+    if (!Number.isFinite(limit) || limit < 0 || !Number.isInteger(limit)) return null
+    if (!/^[0-9a-fA-F]+$/.test(key) || key.length % 2 !== 0) return null
+    const keyBytes = key.length / 2
+    const normalizedKey = key.toLowerCase()
+    switch (type) {
+      case "aes-cbc": {
+        if (![16, 24, 32].includes(keyBytes)) return null
+        if (!/^[0-9a-fA-F]{32}$/.test(iv)) return null
+        if (padding && padding !== "pkcs7" && padding !== "none") return null
+        if (limit !== 0) return null
+        return { type, key: normalizedKey, iv: iv.toLowerCase(), padding: (padding || "pkcs7") as "pkcs7" | "none" }
+      }
+      case "aes-ecb": {
+        if (![16, 24, 32].includes(keyBytes)) return null
+        if (iv) return null
+        if (padding && padding !== "pkcs7" && padding !== "none") return null
+        if (limit !== 0) return null
+        return { type, key: normalizedKey, padding: (padding || "pkcs7") as "pkcs7" | "none" }
+      }
+      case "xor": {
+        if (keyBytes < 1 || keyBytes > 64) return null
+        if (iv) return null
+        return { type, key: normalizedKey, limit }
+      }
+      case "text-xor": {
+        if (keyBytes !== 1) return null
+        if (iv) return null
+        return { type, key: normalizedKey, limit }
+      }
+      default:
+        return null
+    }
   }
 
   async rankingPage(id: string, boardId: string, page: number): Promise<RankingPage> {

@@ -128,6 +128,14 @@ export interface DanmakuCommentItem {
   author?: string
 }
 
+export interface CoverDecryptRule {
+  type: "aes-cbc" | "aes-ecb" | "xor" | "text-xor"
+  key: string
+  iv?: string
+  padding?: "pkcs7" | "none"
+  limit?: number
+}
+
 export interface DynamicHostPolicy {
   mode: "discovered" | "script" | string
   sources?: string[]

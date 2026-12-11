@@ -3,8 +3,9 @@ import * as crypto from "node:crypto"
 import { Buffer } from "node:buffer"
 import { fetch } from "scripting"
 import { clearCfSession, getCfSession, isCloudflareChallenge } from "./cfSession"
+import { moduleManager } from "./moduleManager"
 import { validateExternalHttpUrl } from "./security"
-import type { MediaResult } from "./types"
+import type { CoverDecryptRule, MediaResult } from "./types"
 
 interface StreamAsset {
   kind: "entry_playlist" | "child_playlist" | "key" | "map" | "segment" | "media"
@@ -91,9 +92,110 @@ function decodeTextCover(buf: Buffer): { data: Buffer; mime: string } | null {
   return mime ? { data: img, mime } : null
 }
 
-export function decodeCoverBuffer(buf: Buffer, fallbackCt: string): { data: Buffer; mime: string } | null {
+function decryptAesProbe(
+  encrypted: Buffer,
+  key: Uint8Array,
+  iv: Uint8Array | null,
+  algorithm: "aes-cbc" | "aes-ecb",
+  probeBytes = 256
+): boolean {
+  const probeLen = Math.min(probeBytes, encrypted.length)
+  const aligned = Math.floor(probeLen / 16) * 16
+  if (aligned < 16) return false
+  const name = `${key.length === 16 ? "aes-128" : key.length === 24 ? "aes-192" : "aes-256"}-${algorithm === "aes-cbc" ? "cbc" : "ecb"}`
+  // Scripting 的 crypto 实现要求 ECB 传入零长度 IV（null/undefined 会报 iv.length）
+  const cipherIv = algorithm === "aes-ecb" ? new Uint8Array(0) : iv
+  try {
+    const decipher = crypto.createDecipheriv(name, key, cipherIv)
+    decipher.setAutoPadding(false)
+    const head = Uint8Array.from(encrypted.subarray(0, aligned))
+    const probe = Buffer.concat([decipher.update(head), decipher.final()] as unknown as Uint8Array[])
+    return detectImageMime(probe) !== null
+  } catch {
+    return false
+  }
+}
+
+/** 按模块声明的 coverDecrypt 规则尝试解密（aes-cbc / aes-ecb / xor / text-xor） */
+function decodeDeclaredCover(buf: Buffer, rule: CoverDecryptRule): { data: Buffer; mime: string } | null {
+  const key = Uint8Array.from(Buffer.from(rule.key, "hex"))
+  if (key.length === 0) return null
+
+  if (rule.type === "aes-cbc" || rule.type === "aes-ecb") {
+    const iv = rule.type === "aes-cbc" ? Uint8Array.from(Buffer.from(rule.iv || "", "hex")) : null
+    if (rule.type === "aes-cbc" && (!iv || iv.length !== 16)) return null
+    if (rule.type === "aes-ecb" && rule.iv) return null
+    let encrypted = buf
+    if (rule.type === "aes-cbc" && encrypted.length > 16 && encrypted.subarray(0, 8).toString("ascii") === "Salted__") {
+      encrypted = encrypted.subarray(16)
+    }
+    if (encrypted.length === 0) return null
+    if (rule.padding === "none" && encrypted.length % 16 !== 0) return null
+    if (!decryptAesProbe(encrypted, key, iv, rule.type)) return null
+    const name = `${key.length === 16 ? "aes-128" : key.length === 24 ? "aes-192" : "aes-256"}-${rule.type === "aes-cbc" ? "cbc" : "ecb"}`
+    const cipherIv = rule.type === "aes-ecb" ? new Uint8Array(0) : iv
+    for (const autoPadding of rule.padding === "none" ? [false] : [true, false]) {
+      try {
+        const decipher = crypto.createDecipheriv(name, key, cipherIv)
+        decipher.setAutoPadding(autoPadding)
+        const body = Uint8Array.from(encrypted)
+        const plain = Buffer.concat([decipher.update(body), decipher.final()] as unknown as Uint8Array[])
+        const mime = detectImageMime(plain)
+        if (mime) return { data: plain, mime }
+      } catch {}
+    }
+    return null
+  }
+
+  if (rule.type === "text-xor") {
+    if (key.length !== 1) return null
+    // text-xor 解密后是 data:image/...;base64 文本，不能用图片魔数做探针
+    const total = rule.limit && rule.limit > 0 ? Math.min(buf.length, rule.limit) : Math.min(buf.length, 4096)
+    const plain = Buffer.from(buf)
+    for (let i = 0; i < total; i++) plain[i] ^= key[0]
+    const text = plain.toString("utf8")
+    const comma = text.indexOf(",")
+    if (comma < 0) return null
+    const header = text.slice(0, comma).toLowerCase()
+    if (!header.startsWith("data:image/") || !header.endsWith(";base64")) return null
+    const img = Buffer.from(text.slice(comma + 1).replace(/\s+/g, ""), "base64")
+    const mime = detectImageMime(img)
+    return mime ? { data: img, mime } : null
+  }
+
+  if (rule.type === "xor") {
+    const total = rule.limit && rule.limit > 0 ? Math.min(buf.length, rule.limit) : buf.length
+    const probeLen = Math.min(256, buf.length)
+    const probeXor = Math.min(probeLen, total)
+    const probe = Buffer.from(buf.subarray(0, probeLen))
+    for (let i = 0; i < probeXor; i++) probe[i] ^= key[i % key.length]
+    if (!detectImageMime(probe)) return null
+    const plain = Buffer.from(buf)
+    for (let i = 0; i < total; i++) plain[i] ^= key[i % key.length]
+    const mime = detectImageMime(plain)
+    return mime ? { data: plain, mime } : null
+  }
+
+  return null
+}
+
+export function decodeCoverBuffer(
+  buf: Buffer,
+  fallbackCt: string,
+  rules: CoverDecryptRule[] = []
+): { data: Buffer; mime: string } | null {
   const directMime = detectImageMime(buf)
   if (directMime) return { data: buf, mime: directMime }
+
+  // 模块声明规则（api: 2 coverDecrypt）优先，未命中再回退内置启发式
+  for (const rule of rules) {
+    try {
+      const declared = decodeDeclaredCover(buf, rule)
+      if (declared) return declared
+    } catch {
+      // 单条规则异常不影响后续规则与内置回退
+    }
+  }
 
   const textImg = decodeTextCover(buf)
   if (textImg) return textImg
@@ -981,7 +1083,13 @@ export class LocalStreamProxy {
       res.end("Image Size Out Of Range")
       return
     }
-    const decoded = decodeCoverBuffer(rawBuf, rawCt)
+    let rules: CoverDecryptRule[] = []
+    if (sourceHint) {
+      try {
+        rules = await moduleManager.coverDecryptRules(sourceHint, targetUrl)
+      } catch {}
+    }
+    const decoded = decodeCoverBuffer(rawBuf, rawCt, rules)
     if (!decoded) {
       this.onLog?.("warn", sourceHint || "coverProxy", `封面格式无效或解密失败 (${rawCt || "unknown"}): ${targetHost}`)
       res.statusCode = 502
