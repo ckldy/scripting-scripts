@@ -96,7 +96,8 @@ NetRadio/
 └── tools/
     ├── sync-radiocast.py   # 从 radiocast.co（radio-browser 榜单）增量同步电台 / 回填经纬度
     ├── gen-country-map.py  # 把国家码表同步进 web/index.html 的大洲/中文名映射
-    └── lint-web.py         # web/index.html 静态自检（变量 / 括号 / id / 回调）
+    ├── lint-web.py         # web/index.html 静态自检（变量 / 括号 / id / 回调）
+    └── push_netradio.py    # 打包 + 原子提交到 ckldy/scripting-scripts（token 取自本机 Storage）
 ```
 
 ---
