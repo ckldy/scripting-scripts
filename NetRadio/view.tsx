@@ -28,6 +28,8 @@ export interface RadioStationPayload {
   image?: string;
   largeimage?: string;
   xlimage?: string;
+  lat?: number;
+  lng?: number;
 }
 
 interface NativeRadioMessage {
@@ -81,6 +83,17 @@ function normalizeStation(raw: any): RadioStationPayload | null {
   if (raw.xlimage) out.xlimage = String(raw.xlimage).trim();
   if (raw.lastPlaying) out.lastPlaying = String(raw.lastPlaying).trim();
 
+  // 经纬度：地球图层需要，之前归一化时丢了导致地图上一个点都没有
+  const latRaw = raw.lat ?? raw.geo_lat;
+  const lngRaw = raw.lng ?? raw.lon ?? raw.geo_long;
+  const lat = Number(latRaw);
+  const lng = Number(lngRaw);
+  if (latRaw != null && lngRaw != null && Number.isFinite(lat) && Number.isFinite(lng)
+      && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+    out.lat = lat;
+    out.lng = lng;
+  }
+
   return out;
 }
 
@@ -108,6 +121,26 @@ function setPlayingIntent(playing: boolean) {
   globalIsPlaying = playing;
   dbg("setPlayingIntent=" + playing);
   pushWebPlaybackUI(playing);
+}
+
+// 电台清单体积较大（1 万条 ≈ 5 MB），整包 evaluateJavaScript 会卡顿甚至失败，
+// 这里按块推给 Web，前端 __appendStations 累积后一次性渲染。
+const STATION_CHUNK_SIZE = 400;
+
+async function pushStationsToWeb(ctrl: WebViewController, list: RadioStationPayload[]) {
+  const chunks = Math.ceil(list.length / STATION_CHUNK_SIZE);
+  for (let i = 0; i < list.length; i += STATION_CHUNK_SIZE) {
+    const slice = list.slice(i, i + STATION_CHUNK_SIZE);
+    const isLast = i + STATION_CHUNK_SIZE >= list.length;
+    try {
+      await ctrl.evaluateJavaScript(
+        `window.__appendStations && window.__appendStations(${JSON.stringify(slice)}, ${isLast})`
+      );
+    } catch (e) {
+      dbg("pushStations chunk error: " + String(e));
+    }
+  }
+  dbg("stations pushed to web: " + list.length + " in " + chunks + " chunks");
 }
 
 // 更新 iOS 锁屏和控制中心 NowPlayingInfo
@@ -311,9 +344,7 @@ export default function AppView() {
 
         if (msg.action === "getStations") {
           if (globalStationsList.length > 0) {
-            controller.evaluateJavaScript(
-              `window.__setStations && window.__setStations(${JSON.stringify(globalStationsList)})`
-            ).catch(() => {});
+            await pushStationsToWeb(controller, globalStationsList);
           }
           controller.evaluateJavaScript(
             `window.__onNativePlaybackState && window.__onNativePlaybackState(${JSON.stringify({ playing: globalIsPlaying })})`
@@ -360,12 +391,46 @@ export default function AppView() {
         }
       });
 
+      // loadHTML 的 baseURL 是虚拟域名 https://netradio.app/，相对路径的 vendor 资源必然 404，
+      // 所以加载前把 MapLibre 的 JS/CSS 直接内联进 HTML 字符串。
+      async function inlineVendorAssets(html: string): Promise<string> {
+        let out = html;
+        try {
+          const jsPath = Path.join(Script.directory, "web", "vendor", "maplibre-gl.js");
+          if (await FileManager.exists(jsPath)) {
+            const raw = await FileManager.readAsString(jsPath);
+            const js = raw.replace(/<\/script/gi, "<\\/script");
+            out = out.replace(
+              '<script src="vendor/maplibre-gl.js"></script>',
+              () => "<script>" + js + "</script>"
+            );
+          } else {
+            dbg("vendor maplibre-gl.js missing");
+          }
+          const cssPath = Path.join(Script.directory, "web", "vendor", "maplibre-gl.css");
+          if (await FileManager.exists(cssPath)) {
+            const css = await FileManager.readAsString(cssPath);
+            out = out.replace(
+              '<link rel="stylesheet" href="vendor/maplibre-gl.css">',
+              () => "<style>" + css + "</style>"
+            );
+          } else {
+            dbg("vendor maplibre-gl.css missing");
+          }
+          if (out.indexOf("vendor/maplibre-gl.js") >= 0) dbg("inline vendor: marker not replaced");
+          dbg("inline vendor ok, html=" + out.length);
+        } catch (e) {
+          dbg("inline vendor error: " + String(e));
+        }
+        return out;
+      }
+
       // 加载轻量级 Web 页面
       try {
         const htmlPath = Path.join(Script.directory, "web", "index.html");
         if (await FileManager.exists(htmlPath)) {
           const htmlContent = await FileManager.readAsString(htmlPath);
-          await controller.loadHTML(htmlContent, "https://netradio.app/");
+          await controller.loadHTML(await inlineVendorAssets(htmlContent), "https://netradio.app/");
           if (globalStationsList.length > 0) {
             controller.evaluateJavaScript(
               `window.__setStations && window.__setStations(${JSON.stringify(globalStationsList)})`

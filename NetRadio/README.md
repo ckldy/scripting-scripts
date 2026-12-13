@@ -17,6 +17,9 @@
 衷心感谢原作者 **yichuancq** 开发并开源的 **NetRadio（net-redio）** 项目！
 原仓库设计了极具质感的黑胶唱机拟真动效、复古金属唱臂交互、矩阵式跳动示波器、多主题自适应色板，并悉心整理了全球各大洲数百家优质流媒体广播电台（涵盖 SomaFM、广播流、古典、爵士、电子等丰富品类）。
 
+- 电台目录同步来源：[radiocast.co](https://radiocast.co)（作者 [prateekkeshari](https://prateekkeshari.com)）
+- 底层电台数据库：[radio-browser.info](https://www.radio-browser.info)（开源社区共建）
+
 在将其转换为 Scripting 脚本的过程中，我们完整保留了原项目的全部精致 UI、动效与功能 Tab，同时针对 iOS 移动端生态进行了深度原生增强，将其升级为一款体验丝滑、原生级后台保活的随身网络收音机。
 
 ---
@@ -46,8 +49,33 @@
 - **退出与后台生命周期选项**：退出时提供优雅弹窗询问「后台继续收听」或「完全退出」，不打断听歌体验。
 
 ### 3. 电台数据
-- 内置全球 **1000+** 家公开流媒体电台清单（`stations.json`），覆盖中国（含央广/CRI/地方台）、港澳台、日韩、欧美、南美、大洋洲等 **36 个地区**。
+- 内置全球 **10650** 家公开流媒体电台清单（`stations.json`），覆盖中国（含央广/CRI/地方台）、港澳台、日韩、欧美、南美、大洋洲等 **209 个国家/地区**。
 - 数据按国家/地区归类，前端支持按大洲 → 国家逐级筛选。
+- 其中 **9553 家** 由 [radiocast.co](https://radiocast.co) 榜单同步而来（`source: "radiocast"`），榜单口径为 radio-browser.info 按点击量排序；后续可用 `tools/sync-radiocast.py` 一键增量刷新。
+
+---
+
+## Radiocast 皮肤（1.2.0）
+
+播放器与全站视觉对齐 [radiocast.co](https://radiocast.co) 实测设计值（浅/深双主题）：
+
+- **悬浮玻璃播放面板**：24px 圆角、`surface@96%` + 1px `edge` 描边 + 顶部 1px 高光，含时间码（tabular-nums）、凹槽式台名区（内含播放中榴弹）、拟物播放键（`key-face` 渐变 / 按下态 `key-face-down`）与音量条。
+- **收起 / 展开两态**：默认展开，收起只保留时间码 + 工具行 + 台名凹槽；状态持久化到 `localStorage`。
+- **全站换肤**：顶栏改悬浮胶囊搜索 + 圆形幽灵按钮，侧栏/卡片/弹层统一 `surface` / `edge` / `highlight` 体系，强调色换成 radiocast 薄荷绿（浅色 `#0f8f68`、深色 `#62cda8`），36 套自定义强调色仍可覆盖。
+- **频谱保留**：11×8 电平榴弹移入台名凹槽右侧，底色跟随 `--spec-bg` 变量，深浅主题自动切换。
+
+关键令牌（`web/index.html` 的 `:root` / `html.theme-light`）：
+
+| Token | 浅色 | 深色 |
+|---|---|---|
+| `--bg-root` | `#e9ebee` | `#18191b` |
+| `--bg-panel` | `#f5f6f8` | `#212326` |
+| `--well` | `#eaecef` | `#1c1e21` |
+| `--ink / --ink-muted / --ink-faint` | `#23262b` / `#5f6570` / `#626974` | `#eff0f2` / `#a9adb4` / `#858a92` |
+| `--accent` | `#0f8f68` | `#62cda8` |
+| `--edge / --highlight` | `rgba(28,32,40,.12)` / `rgba(255,255,255,.72)` | `rgba(255,255,255,.085)` / `rgba(255,255,255,.04)` |
+
+自检：`python3 tools/lint-web.py`（CSS 变量覆盖、括号平衡、DOM id 引用、回调存在性）。
 
 ---
 
@@ -59,10 +87,59 @@ NetRadio/
 ├── README.md           # 项目说明、转换说明与致谢声明
 ├── index.tsx           # 入口：Navigation 全屏挂载 + 最小化后台保活
 ├── view.tsx            # 主视图：NavigationStack + WebView + 原生 AVPlayer/MediaPlayer 桥接
-├── stations.json       # 全球 1000+ 电台数据清单
-└── web/
-    └── index.html      # 完整保留全部 UI、动效与 Tab 的单文件前端
+├── stations.json       # 全球 10650 家电台数据清单（5.2 MB，分块注入 WebView）
+├── web/
+│   ├── index.html      # 完整前端（含 radiocast 皮肤 + MapLibre 地球接线）
+│   └── vendor/
+│       ├── maplibre-gl.js  # MapLibre GL JS v5.24.1（BSD-3，加载时由 view.tsx 内联）
+│       └── maplibre-gl.css
+└── tools/
+    ├── sync-radiocast.py   # 从 radiocast.co（radio-browser 榜单）增量同步电台 / 回填经纬度
+    ├── gen-country-map.py  # 把国家码表同步进 web/index.html 的大洲/中文名映射
+    └── lint-web.py         # web/index.html 静态自检（变量 / 括号 / id / 回调）
 ```
+
+---
+
+## 电台数据同步（radiocast.co）
+
+radiocast.co 的目录完全来自 radio-browser.info 的 `order=clickcount` 榜单，本项目按同样的分批策略抓取并对齐本地字段：
+
+```bash
+python3 tools/sync-radiocast.py                # 全量同步（上限 10000 条）
+python3 tools/sync-radiocast.py --limit 1200   # 只同步榜单前 1200 条候选
+python3 tools/sync-radiocast.py --dry-run      # 只统计不写文件
+python3 tools/sync-radiocast.py --codes-json   # 输出新增国家码（配合 gen-country-map.py）
+python3 tools/gen-country-map.py               # 重建前端大洲/中文国家名映射
+```
+
+脚本只往 `stations.json` 的 `channels` 尾部追加，已有条目原样保留；按 `url_resolved` + 名称 + `stationuuid` 三重去重，写入使用临时文件 + `os.replace` 原子替换。
+
+---
+
+## 3D 地球（1.6.0，直接用原版）
+
+不再自绘，直接跑 radiocast.co 同款方案：**MapLibre GL JS v5.24.1（球体投影）+ Carto 底图 + 同一套电台图层参数**。
+
+- **底图**：`basemaps.cartocdn.com/gl/positron-gl-style/style.json`（浅色）/ `dark-matter-gl-style/style.json`（深色），与原站一字不差；矢量瓦片也是 Carto 官方（`tiles.basemaps.cartocdn.com`）。
+- **球体**：`setProjection({ type:'globe' })` + `setSky({ 'atmosphere-blend': 0 })`，与源码完全一致。
+- **地图参数**（照抄）：`center [0,20]`、`zoom 1.5`（本项目起始 `[12,22]/1.4`，适配 40vh 舞台）、`maxZoom 20 / minZoom 1`、`antialias:true`、`maxPitch:85`、`renderWorldCopies:true`、`fadeDuration:0`、`attributionControl:false`。
+- **电台图层**（表达式逐项照抄）：
+  - 颜色：收藏 `#FF3366`；当前台 `transparent`（由单独的选中圆点接管）；其余浅色 `#59636E`、深色 `#AAB1BA`
+  - 半径：`zoom 0→2.15, 2→2.55, 5→3.6, 22→8`
+  - 描边：`0→0.15, 5→0.45, 22→1`（当前台为 0），岛色 `#FFF`（深色 `#000`），不透明度 0.5
+  - 点不透明度：`0→0.62, 5→0.70, 22→0.84`
+- **当前台**：`selected-station` 圆点（半径 6、描边 2、薄荷绿）+ `selected-station-pulse` 光晕（半径 16→24、透明度 0.28→0.06、blur 0.5，2 秒正弦）。
+- **电台点**：`stations.json` 里 **9697/10650** 条有经纬度；`view.tsx` 的 `RadioStationPayload` 必须同时带 `lat/lng`（1.6.2 前的漏字段导致真机 0 个点），前端的 `mapStationFeatures()` 再做 ±90/±180 校验后喂给 GeoJSON source。
+- **联动**：点圆点开播；`playStation()` → `flyTo`（`curve 1.42`、1.6s、`padding 28`、目标 zoom `max(cur,2.2)+0.6`）。
+- **空闲自转**：沿用原版 `center.lng += 0.02`、`zoom < 3.2`、5 秒无操作；本项目降到约 15fps（原版 60fps）并在有当前台时停转，脉冲循环降到约 20fps 省电。
+- **主题**：切浅/深时 `setStyle` 换 Positron ↔ Dark Matter，保留相机（center/zoom/bearing/pitch）后重建图层。
+
+依赖：`web/vendor/maplibre-gl.js`（1.06 MB）+ `.css`（70 KB）本地内置；底图 style/瓦片需联网。
+
+> 注意：WebView 用 `loadHTML(html, "https://netradio.app/")` 加载（虚拟 origin），相对路径的 vendor 资源会 404。`view.tsx` 的 `inlineVendorAssets()` 在加载前把 JS/CSS 直接内联进 HTML 字符串（已转义 `</script`），所以 index.html 里保留的是 `<script src="vendor/...">`，便于 file:// 调试。
+
+性能实测（1 万点）：建 GeoJSON 4 ms，`setData` 即时，`queryRenderedFeatures` 命中正常。
 
 ---
 

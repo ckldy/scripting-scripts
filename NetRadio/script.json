@@ -1,7 +1,7 @@
 {
   "name": "NetRadio",
-  "version": "1.0.1",
-  "description": "基于 net-redio 的网络收音机：收录全球上千家公开流媒体电台，支持黑胶唱片旋转、电平示波器、主题调色板与后台锁屏播控。",
+  "version": "1.6.3",
+  "description": "基于 net-redio 的网络收音机：收录全球上万家公开流媒体电台（同步 radiocast.co 榜单），直接复用 radiocast.co 的 MapLibre 3D 地球（Carto Positron/Dark Matter 底图 + 球体投影 + 电台点图层），radiocast 悬浮玻璃播放面板，支持黑胶唱片旋转、电平示波器与后台锁屏播控。",
   "color": "rgba(61, 139, 253, 1)",
   "icon": "radio",
   "runInApp": false,
@@ -23,7 +23,7 @@
     "en": "NetRadio"
   },
   "localizedDescriptions": {
-    "zh": "基于 net-redio 的网络收音机：收录全球上千家公开流媒体电台，支持黑胶唱片旋转、电平示波器、主题调色板与后台锁屏播控。",
-    "en": "Online Radio Player converted from net-redio with vinyl stage, audio spectrum, theme accents, and iOS NowPlaying lockscreen controls."
+    "zh": "基于 net-redio 的网络收音机：收录全球上万家公开流媒体电台（同步 radiocast.co 榜单），直接复用 radiocast.co 的 MapLibre 3D 地球（Carto Positron/Dark Matter + 球体投影 + 电台点），radiocast 悬浮玻璃播放面板，支持黑胶唱片旋转、电平示波器与后台锁屏播控。",
+    "en": "Online Radio Player converted from net-redio with 10,000+ stations synced from radiocast.co, vinyl stage, audio spectrum, theme accents, and iOS NowPlaying lockscreen controls."
   }
 }

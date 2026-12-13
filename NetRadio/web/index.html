@@ -4,45 +4,88 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>NetRadio - 网络收音机</title>
+  <link rel="stylesheet" href="vendor/maplibre-gl.css">
+  <script src="vendor/maplibre-gl.js"></script>
   <style>
     :root {
       color-scheme: dark;
-      --bg-root: #0a0b0d;
-      --bg-panel: #12141a;
-      --bg-card: #1a1d26;
-      --bg-card-hover: #22262f;
-      --border: rgba(255, 255, 255, 0.08);
-      --text: #f0f2f5;
-      --text-muted: #8b919d;
-      --accent: #3d8bfd;
-      --accent-dim: rgba(61, 139, 253, 0.16);
-      --live: #ff4d4f;
-      --surface-hover: rgba(255, 255, 255, 0.04);
-      --surface-muted: rgba(255, 255, 255, 0.06);
-      --card-active-border: rgba(61, 139, 253, 0.35);
+      --bg-root: #18191b;
+      --bg-panel: #212326;
+      --bg-card: #212326;
+      --bg-card-hover: #2a2d31;
+      --border: rgba(255, 255, 255, 0.085);
+      --text: #eff0f2;
+      --text-muted: #a9adb4;
+      --accent: #62cda8;
+      --accent-dim: rgba(98, 205, 168, 0.12);
+      --live: #ff6b6b;
+      --surface-hover: rgba(255, 255, 255, 0.05);
+      --surface-muted: rgba(255, 255, 255, 0.07);
+      --card-active-border: rgba(98, 205, 168, 0.42);
       --vol-track: rgba(255, 255, 255, 0.16);
-      --brand-end: #7c5cff;
+      --brand-end: #3fba8f;
       --sidebar-w: 240px;
       --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+      /* ===== radiocast 皮肤令牌（沿用同一套语义） ===== */
+      --surface-hi: #25272a;
+      --surface-2: #2a2d31;
+      --well: #1c1e21;
+      --ink: #eff0f2;
+      --ink-muted: #a9adb4;
+      --ink-faint: #858a92;
+      --edge: rgba(255, 255, 255, 0.085);
+      --highlight: rgba(255, 255, 255, 0.04);
+      --shadow-rgb: 0 0 0;
+      --key-face: linear-gradient(180deg, #292c30, #25282b);
+      --key-face-down: #1e2023;
+      --accent-strong: #3fba8f;
+      --accent-soft: rgba(98, 205, 168, 0.12);
+      --favorite: #ffb84d;
+      --spec-bg: #1c1e21;
+      --globe-ocean: #16191d;
+      --globe-land: #2c3137;
+      --globe-coast: #454c55;
+      --radius-card: 16px;
+      --radius-sheet: 24px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+      --vinyl-spin-duration: 1.8s;
       font-size: 13px;
     }
     html.theme-light {
       color-scheme: light;
-      --bg-root: #eef1f7;
-      --bg-panel: #ffffff;
-      --bg-card: #e4e8f1;
-      --bg-card-hover: #dbe0eb;
-      --border: rgba(0, 0, 0, 0.1);
-      --text: #14161c;
-      --text-muted: #5c6470;
-      --accent: #2563eb;
-      --accent-dim: rgba(37, 99, 235, 0.14);
+      --bg-root: #e9ebee;
+      --bg-panel: #f5f6f8;
+      --bg-card: #f5f6f8;
+      --bg-card-hover: #fafbfc;
+      --border: rgba(28, 32, 40, 0.12);
+      --text: #23262b;
+      --text-muted: #5f6570;
+      --accent: #0f8f68;
+      --accent-dim: rgba(15, 143, 104, 0.11);
       --live: #e11d48;
       --surface-hover: rgba(0, 0, 0, 0.05);
       --surface-muted: rgba(0, 0, 0, 0.06);
-      --card-active-border: rgba(37, 99, 235, 0.45);
-      --vol-track: rgba(0, 0, 0, 0.16);
-      --brand-end: #6366f1;
+      --card-active-border: rgba(15, 143, 104, 0.42);
+      --vol-track: rgba(0, 0, 0, 0.14);
+      --brand-end: #087a58;
+      --surface-hi: #fafbfc;
+      --surface-2: #eceef1;
+      --well: #eaecef;
+      --ink: #23262b;
+      --ink-muted: #5f6570;
+      --ink-faint: #626974;
+      --edge: rgba(28, 32, 40, 0.12);
+      --highlight: rgba(255, 255, 255, 0.72);
+      --shadow-rgb: 26 30 38;
+      --key-face: linear-gradient(180deg, #f9fafb, #f1f2f4);
+      --key-face-down: #e9ebee;
+      --accent-strong: #087a58;
+      --accent-soft: rgba(15, 143, 104, 0.11);
+      --favorite: #d98600;
+      --spec-bg: #eceef1;
+      --globe-ocean: #d4dadc;
+      --globe-land: #fafaf8;
+      --globe-coast: #ccd3d8;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
     input, textarea { user-select: text; -webkit-user-select: text; }
@@ -172,23 +215,36 @@
     .vinyl-label-fallback { width: 100%; height: 100%; background: var(--accent); opacity: 0.88; display: flex; align-items: center; justify-content: center; }
     .vinyl-label-fallback svg { width: 20px; height: 20px; fill: #fff; }
     .tonearm { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
+    /* 唱臂：支点在盘右上方（真机就是这么装的），臂向盘内探，针头落在纹槽上 */
     .tonearm__pillar {
-      position: absolute; top: 2px; left: -14px; width: 20px; height: 22px; border-radius: 4px 4px 3px 3px;
-      background: linear-gradient(270deg, #252830, #4c5058, #2e3138);
-      box-shadow: inset 0 1px 0 rgba(255,255,255,0.14), inset 0 -2px 4px rgba(0,0,0,0.35), 0 3px 8px rgba(0,0,0,0.4);
+      position: absolute; top: -5px; right: -7px; width: 24px; height: 24px; border-radius: 50%;
+      background: radial-gradient(circle at 34% 28%, #969ca4, #4d525a 52%, #23262b 100%);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), inset 0 -2px 4px rgba(0,0,0,0.45), 0 4px 10px rgba(0,0,0,0.42);
     }
     .tonearm__pillar::after {
-      content: ''; position: absolute; top: 5px; left: 50%; width: 8px; height: 8px; margin-left: -4px; border-radius: 50%;
-      background: radial-gradient(circle at 65% 30%, #8a9098, #3a3d44 55%, #1e2126);
+      content: ''; position: absolute; inset: 7px; border-radius: 50%;
+      background: radial-gradient(circle at 62% 34%, #767c85, #2b2e34);
+      box-shadow: inset 0 1px 2px rgba(0,0,0,0.55);
     }
     .tonearm__swing {
-      position: absolute; top: 18px; left: -6px; width: 8px; height: 86px;
-      transform-origin: 50% 0; transform: rotate(34deg); transition: transform 0.55s cubic-bezier(0.33, 1, 0.68, 1);
+      position: absolute; top: 7px; right: 5px; width: 0; height: 0;
+      transform-origin: 0 0; transform: rotate(6deg);
+      transition: transform 0.55s cubic-bezier(0.33, 1, 0.68, 1);
     }
-    .tonearm--playing .tonearm__swing { transform: rotate(-24deg); }
-    .tonearm__tube { width: 5px; height: 62px; margin: 0 auto; border-radius: 2px; background: linear-gradient(270deg, #1a1c20, #6a6e76 42%, #9ea2a8 50%, #5a5e64 58%, #22252a); box-shadow: -1px 0 2px rgba(0,0,0,0.45); }
-    .tonearm__headshell { position: relative; width: 14px; height: 18px; margin: -1px auto 0; border-radius: 3px 3px 4px 4px; background: linear-gradient(145deg, #454950, #1f2228); box-shadow: 0 2px 6px rgba(0,0,0,0.45); }
-    .tonearm__stylus { position: absolute; bottom: -4px; left: 50%; width: 2px; height: 5px; margin-left: -1px; border-radius: 0 0 1px 1px; background: linear-gradient(180deg, #b8bcc4, #6e737c); }
+    .tonearm--playing .tonearm__swing { transform: rotate(26deg); }
+    .tonearm__tube {
+      position: absolute; left: -2px; top: 0; width: 4px; height: 58px; border-radius: 2px;
+      background: linear-gradient(90deg, #14161a, #6f747c 38%, #a4aab2 50%, #4a4e55 64%, #191c20);
+      box-shadow: 0 1px 2px rgba(0,0,0,0.5);
+    }
+    .tonearm__headshell {
+      position: absolute; left: -6px; top: 54px; width: 12px; height: 17px;
+      border-radius: 2px 2px 4px 4px;
+      background: linear-gradient(160deg, #4f545c, #1e2126 70%);
+      box-shadow: 0 2px 5px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.12);
+      transform: rotate(-9deg);
+    }
+    .tonearm__stylus { position: absolute; bottom: -4px; left: 50%; width: 2px; height: 5px; margin-left: -1px; border-radius: 0 0 1px 1px; background: linear-gradient(180deg, #c2c6cd, #6e737c); }
     .stage-audio-info { text-align: center; margin-top: 6px; max-width: 92%; }
     .audio-title { margin: 0; font-size: 14px; font-weight: 700; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .audio-sub { margin: 3px 0 0; font-size: 11px; color: var(--text-muted); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
@@ -334,6 +390,285 @@
     .btn-delete { width: 28px; height: 28px; border-radius: 6px; border: none; background: transparent; color: var(--text-muted); cursor: pointer; display: flex; align-items: center; justify-content: center; }
     .btn-delete:hover { color: #f87171; }
     @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } }
+
+    /* ===================== Radiocast 皮肤覆层 =====================
+       命名、尺寸、配色均对齐 radiocast.co 实测值：
+       卡片 16px / 面板 24px 圆角，1px --edge，顶部 1px --highlight，
+       拟物按键 key-face 渐变 + 按下态 key-face-down，强调色只用于收藏与选中。 */
+    html, body { background: var(--bg-root); }
+    body { background-image: radial-gradient(120% 80% at 50% -10%, color-mix(in srgb, var(--bg-panel) 70%, transparent), transparent 70%); }
+
+    /* ---- 顶栏：悬浮胶囊搜索 + 圆形幽灵按钮 ---- */
+    .toolbar {
+      background: transparent; border-bottom: none; gap: 10px;
+      padding-top: max(10px, env(safe-area-inset-top)); padding-bottom: 10px;
+      padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right));
+    }
+    .btn-toolbar {
+      min-width: 40px; height: 40px; padding: 0 10px; border-radius: 999px;
+      border: 1px solid var(--edge); background: color-mix(in srgb, var(--bg-panel) 92%, transparent);
+      color: var(--ink-muted); box-shadow: 0 1px 0 var(--highlight) inset;
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      transition: color .18s var(--ease), background .18s var(--ease), transform .12s var(--ease);
+    }
+    .btn-toolbar:hover { color: var(--ink); background: var(--bg-card-hover); }
+    .btn-toolbar:active { transform: scale(.96); }
+    .btn-toolbar.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 42%, transparent); background: var(--accent-soft); }
+    .btn-label { font-size: 11px; font-weight: 600; color: inherit; }
+    .search-wrap {
+      height: 40px; padding: 0 14px; gap: 8px; border-radius: 999px;
+      background: color-mix(in srgb, var(--bg-panel) 92%, transparent); border: 1px solid var(--edge);
+      box-shadow: 0 1px 0 var(--highlight) inset; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    }
+    .search-input { font-size: 13px; }
+    .fav-badge {
+      background: var(--accent); color: var(--bg-root); box-shadow: 0 0 0 2px var(--bg-panel);
+      font-weight: 700; border-radius: 999px;
+    }
+
+    /* ---- 侧栏 ---- */
+    .sidebar {
+      background: color-mix(in srgb, var(--bg-panel) 96%, transparent);
+      border-right: 1px solid var(--edge); box-shadow: 6px 0 30px rgb(var(--shadow-rgb) / .18);
+      backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    }
+    .sidebar-overlay { background: rgb(var(--shadow-rgb) / .28); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+    .brand { border-bottom: 1px solid var(--edge); padding: 14px; }
+    .brand-mark {
+      width: 34px; height: 34px; border-radius: 11px; color: var(--accent);
+      background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+    }
+    .brand-mark svg { fill: var(--accent); width: 17px; height: 17px; }
+    .brand-text strong { font-size: 14.5px; letter-spacing: -.01em; }
+    .brand-text span { font-size: 10.5px; color: var(--ink-faint); }
+    .sidebar-nav-pinned { border-bottom: 1px solid var(--edge); }
+    .nav-item { border-radius: 10px; font-size: 12.5px; color: var(--ink-muted); padding: 9px 10px; }
+    .nav-item:hover { background: var(--surface-hover); color: var(--ink); }
+    .nav-item.active { background: var(--accent-soft); color: var(--accent); }
+    .nav-continent-summary { font-size: 11px; color: var(--ink-faint); padding: 7px 8px; }
+    .nav-item--country { font-size: 11.5px; }
+    .nav-country-text { font-variant-numeric: tabular-nums; }
+
+    /* ---- 舞台：去掉分隔线，融入底色 ---- */
+    .main { background: transparent; }
+    .main-stage { border-bottom: none; padding: 4px 14px 6px; background: transparent; }
+    .audio-title { font-size: 15px; font-weight: 650; letter-spacing: -.012em; }
+    .audio-sub { font-size: 11.5px; color: var(--ink-muted); }
+    .vinyl-wrap { width: 118px; height: 118px; }
+    .vinyl-label { border-color: color-mix(in srgb, var(--bg-root) 70%, #000); }
+    .content-area { padding: 10px 14px 18px; }
+    .section-title { font-size: 10.5px; letter-spacing: .1em; color: var(--ink-faint); }
+
+    /* ---- 电台卡片 ---- */
+    .card {
+      border-radius: var(--radius-card); border: 1px solid var(--edge); background: var(--bg-panel);
+      padding: 10px 38px 10px 10px; box-shadow: 0 1px 0 var(--highlight) inset, 0 1px 2px rgb(var(--shadow-rgb) / .06);
+      transition: background .18s var(--ease), border-color .18s var(--ease), transform .18s var(--ease);
+    }
+    .card:hover { background: var(--bg-card-hover); border-color: color-mix(in srgb, var(--accent) 26%, var(--edge)); transform: translateY(-1px); }
+    .card.active {
+      background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent), 0 1px 0 var(--highlight) inset;
+    }
+    .card-avatar {
+      width: 46px; height: 46px; border-radius: 12px; border: 1px solid var(--edge);
+      background: var(--bg-card-hover); box-shadow: 0 1px 0 var(--highlight) inset;
+    }
+    .card-live { background: rgb(var(--shadow-rgb) / .55); border-radius: 4px; font-size: 7px; }
+    .card-avatar-icon {
+      position: absolute; inset: 0; margin: auto; width: 18px; height: 18px;
+      fill: var(--ink-faint); opacity: .75;
+    }
+    .card-name { font-size: 13px; font-weight: 600; letter-spacing: -.008em; }
+    .card-name-num { color: var(--ink-faint); font-weight: 600; }
+    .card-provider { font-size: 9.5px; text-transform: none; letter-spacing: 0; color: var(--ink-faint); font-weight: 500; }
+    .card-desc { font-size: 11px; color: var(--ink-muted); }
+    .card-fav {
+      top: 8px; right: 8px; width: 28px; height: 28px; border-radius: 10px;
+      background: transparent; color: var(--ink-faint); border: 1px solid transparent;
+    }
+    .card-fav:hover { background: var(--surface-muted); color: var(--ink); }
+    .card-fav.active { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+
+    /* ---- 播放器：Radiocast 式悬浮面板 ---- */
+    .player-shell {
+      flex-shrink: 0; z-index: 30;
+      padding: 0 12px calc(10px + env(safe-area-inset-bottom));
+      padding-left: max(12px, env(safe-area-inset-left));
+      padding-right: max(12px, env(safe-area-inset-right));
+      background: transparent;
+    }
+    .player-card {
+      width: 100%; max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px;
+      padding: 12px 14px 14px; border-radius: var(--radius-sheet);
+      background: color-mix(in srgb, var(--bg-panel) 96%, transparent);
+      border: 1px solid var(--edge);
+      box-shadow: 0 1px 0 var(--highlight) inset, 0 14px 34px rgb(var(--shadow-rgb) / .18);
+      backdrop-filter: blur(20px) saturate(120%); -webkit-backdrop-filter: blur(20px) saturate(120%);
+    }
+    .player-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px; }
+    .player-time { font-size: 13px; font-variant-numeric: tabular-nums; color: var(--ink-muted); letter-spacing: .02em; }
+    .player-actions { display: flex; align-items: center; gap: 4px; }
+    .ghost-btn {
+      width: 38px; height: 38px; padding: 0; border: 1px solid transparent; border-radius: 12px;
+      background: transparent; color: var(--ink-muted); cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      transition: background .18s var(--ease), color .18s var(--ease), transform .12s var(--ease);
+    }
+    .ghost-btn:hover { background: var(--surface-muted); color: var(--ink); }
+    .ghost-btn:active { transform: scale(.94); }
+    .ghost-btn svg { width: 20px; height: 20px; fill: currentColor; }
+    .ghost-btn.active { color: var(--accent); background: var(--accent-soft); }
+    .btn-timer-wrap { position: relative; }
+    .timer-badge {
+      position: absolute; top: 0; right: 0; min-width: 15px; height: 15px; padding: 0 3px; font-size: 8px;
+      font-weight: 800; line-height: 15px; border-radius: 999px; background: var(--accent); color: var(--bg-root);
+      text-align: center; box-shadow: 0 0 0 2px var(--bg-panel);
+    }
+
+    .now-well {
+      display: flex; align-items: center; gap: 12px; padding: 10px 12px;
+      border-radius: 16px; background: var(--well); border: 1px solid var(--edge);
+      box-shadow: inset 0 1px 0 var(--highlight); position: relative; overflow: hidden;
+    }
+    .now-thumb {
+      width: 46px; height: 46px; border-radius: 12px; border: 1px solid var(--edge);
+      background: var(--bg-card-hover); box-shadow: 0 1px 0 var(--highlight) inset;
+    }
+    .now-thumb-fallback { background: var(--accent-soft); }
+    .now-thumb-fallback svg { fill: var(--accent); }
+    .now-meta { min-width: 0; flex: 1; gap: 3px; }
+    .now-title {
+      font-size: 16.5px; font-weight: 650; letter-spacing: -.015em; color: var(--ink);
+      white-space: normal; line-height: 1.22;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .now-detail { font-size: 12px; color: var(--ink-muted); }
+    .spectrum-slot {
+      width: 76px; height: 32px; border-radius: 10px; border: 1px solid var(--edge);
+      background: var(--spec-bg); box-shadow: inset 0 1px 0 var(--highlight); flex-shrink: 0;
+    }
+    .spectrum-slot.idle { opacity: .5; }
+
+    .player-transport { display: flex; align-items: center; gap: 10px; }
+    .key-btn {
+      width: 46px; height: 46px; flex-shrink: 0; padding: 0; border-radius: 14px;
+      border: 1px solid var(--edge); background: var(--key-face); color: var(--accent); cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      box-shadow: 0 1px 0 var(--highlight) inset, 0 2px 6px rgb(var(--shadow-rgb) / .16);
+      transition: transform .12s var(--ease), background .18s var(--ease), opacity .18s var(--ease);
+    }
+    .key-btn:active:not(:disabled) { background: var(--key-face-down); transform: translateY(1px) scale(.985); }
+    .key-btn:disabled { opacity: .45; cursor: not-allowed; }
+    .key-btn svg { width: 20px; height: 20px; fill: currentColor; }
+    .transport-actions { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; justify-content: flex-end; padding-right: 2px; }
+    .volume-block { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; width: auto; min-width: 0; max-width: none; }
+    .vol-slider {
+      width: 88px; min-width: 72px; max-width: 88px; height: 22px; margin: 0;
+      -webkit-appearance: none; background: transparent;
+    }
+    .vol-slider::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: var(--vol-track); }
+    .vol-slider::-webkit-slider-thumb {
+      -webkit-appearance: none; width: 14px; height: 14px; margin-top: -5px; border-radius: 50%;
+      background: var(--accent); box-shadow: 0 0 0 2px var(--bg-panel), 0 1px 3px rgb(var(--shadow-rgb) / .3);
+    }
+    .tools-divider { display: none; }
+    .player-shell.collapsed .player-transport { display: none; }
+    .player-shell.collapsed .player-card { padding-bottom: 10px; }
+    .player-shell .player-transport { animation: transport-in .22s var(--ease); }
+    @keyframes transport-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+    /* ---- 地图舞台（离线世界轮廓 + 电台点） ---- */
+    .main-stage {
+      position: relative; display: block; padding: 0; border: none; overflow: hidden;
+      height: clamp(240px, 40vh, 420px); flex-shrink: 0;
+      border-radius: 0 0 20px 20px;
+      background: var(--well);
+    }
+    .map-canvas-wrap { position: absolute; inset: 0; }
+    .globe-map { position: absolute; inset: 0; }
+    .globe-map canvas { display: block; outline: none; }
+    .globe-map .maplibregl-ctrl-attrib,
+    .globe-map .maplibregl-ctrl-bottom-left,
+    .globe-map .maplibregl-ctrl-bottom-right { display: none !important; }
+    .map-tools {
+      position: absolute; top: 10px; right: 10px; z-index: 3;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .map-btn {
+      width: 34px; height: 34px; padding: 0; border-radius: 12px;
+      border: 1px solid var(--edge); color: var(--ink-muted);
+      background: color-mix(in srgb, var(--bg-panel) 88%, transparent);
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      font-size: 15px; line-height: 1; font-weight: 600;
+      display: flex; align-items: center; justify-content: center;
+      box-shadow: 0 1px 0 var(--highlight) inset;
+    }
+    .map-btn:active { transform: scale(.94); }
+    .map-btn.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 38%, transparent); background: var(--accent-soft); }
+    .map-no-data {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      font-size: 12px; color: var(--ink-faint);
+    }
+    .stage-audio-info--overlay {
+      position: absolute; left: 10px; bottom: 10px; right: 84px; z-index: 3; margin: 0;
+      padding: 8px 12px; border-radius: 14px; text-align: left;
+      background: color-mix(in srgb, var(--bg-panel) 86%, transparent);
+      border: 1px solid var(--edge);
+      box-shadow: 0 1px 0 var(--highlight) inset;
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    }
+    .stage-audio-info--overlay .audio-title {
+      font-size: 14px; font-weight: 650; letter-spacing: -.012em; margin: 0 0 2px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .stage-audio-info--overlay .audio-sub { font-size: 11px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .vinyl-deck--mini {
+      position: absolute; right: 4px; bottom: 4px; z-index: 2; margin: 0;
+      width: 70px; height: 70px; display: flex; align-items: center; justify-content: center;
+      opacity: .95; pointer-events: none;
+    }
+    .vinyl-deck--mini .vinyl-wrap {
+      /* flex 会把 112px 的 wrap 压到 70px，再 scale 就成了椭圆，必须锁住主轴尺寸 */
+      flex: 0 0 112px; width: 112px; height: 112px;
+      transform: scale(.6); transform-origin: 50% 50%;
+    }
+
+    /* ---- 弹层与子视图 ---- */
+    .timer-modal { background: rgb(var(--shadow-rgb) / .34); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+    .timer-modal-content {
+      border-radius: var(--radius-sheet) var(--radius-sheet) 0 0; border: 1px solid var(--edge); border-bottom: none;
+      background: color-mix(in srgb, var(--bg-panel) 97%, transparent);
+      box-shadow: 0 -16px 40px rgb(var(--shadow-rgb) / .22); padding: 20px 16px calc(22px + env(safe-area-inset-bottom));
+    }
+    .timer-modal-title { font-size: 16px; letter-spacing: -.01em; }
+    .timer-chip {
+      border-radius: 12px; border: 1px solid var(--edge); background: var(--surface-2);
+      font-size: 12.5px; box-shadow: 0 1px 0 var(--highlight) inset;
+    }
+    .timer-chip:hover { background: var(--bg-card-hover); }
+    .timer-chip.active { border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: var(--accent-soft); color: var(--accent); }
+    .subview { background: var(--bg-root); }
+    .subview-toolbar { background: transparent; border-bottom: 1px solid var(--edge); }
+    .subview-title { font-size: 16px; letter-spacing: -.01em; }
+    .settings-block-title { font-size: 13.5px; }
+    .settings-block-hint { color: var(--ink-faint); }
+    .settings-chip {
+      border-radius: 12px; border: 1px solid var(--edge); background: var(--surface-2);
+      box-shadow: 0 1px 0 var(--highlight) inset;
+    }
+    .settings-chip:hover { background: var(--bg-card-hover); }
+    .settings-chip.active { border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: var(--accent-soft); color: var(--accent); }
+    .theme-accent-swatch { border-radius: 12px; }
+    .theme-accent-swatch.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--bg-panel); }
+    .switch-btn { border-radius: 999px; background: var(--surface-2); border: 1px solid var(--edge); }
+    .switch-btn.active { background: var(--accent); border-color: transparent; }
+    .switch-knob { background: #fff; box-shadow: 0 1px 3px rgb(var(--shadow-rgb) / .3); }
+    .about-card { border-radius: var(--radius-card); background: var(--bg-panel); border: 1px solid var(--edge); box-shadow: 0 1px 0 var(--highlight) inset; }
+    .about-link-box { background: var(--well); border: 1px solid var(--edge); border-radius: 12px; }
+    .btn-copy { border-radius: 8px; border: 1px solid var(--edge); background: var(--surface-2); }
+    .history-item { border-radius: 12px; background: var(--bg-panel); border: 1px solid var(--edge); }
+    .history-item:hover { background: var(--bg-card-hover); }
   </style>
 </head>
 <body>
@@ -391,8 +726,17 @@
 
     <div class="app-container">
       <main class="main">
-        <section class="main-stage">
-          <div class="vinyl-deck">
+        <section class="main-stage" id="mapStage">
+          <div class="map-canvas-wrap">
+            <div class="globe-map" id="globeMap"></div>
+            <div class="map-no-data" id="mapNoData" style="display:none;">地图数据未就绪</div>
+          </div>
+          <div class="map-tools">
+            <button type="button" class="map-btn" onclick="mapZoomBy(1.7)" aria-label="放大">+</button>
+            <button type="button" class="map-btn" onclick="mapZoomBy(1/1.7)" aria-label="缩小">−</button>
+            <button type="button" class="map-btn" id="mapFollowBtn" onclick="mapFollowPlaying()" aria-label="定位到正在播放的电台">◎</button>
+          </div>
+          <div class="vinyl-deck vinyl-deck--mini" id="vinylDeck">
             <div class="vinyl-wrap" id="vinylWrap">
               <div class="vinyl-disc" id="vinylDisc">
                 <div class="vinyl-grooves"></div>
@@ -410,10 +754,11 @@
               </div>
             </div>
           </div>
-          <div class="stage-audio-info">
+          <div class="stage-audio-info stage-audio-info--overlay">
             <p class="audio-title" id="stageTitle">NetRadio 网络收音机</p>
-            <p class="audio-sub" id="stageSub">从下方列表中挑选电台，支持全球免费公开流媒体广播</p>
+            <p class="audio-sub" id="stageSub">拖拽旋转地球 · 双指缩放 · 点圆点选台</p>
           </div>
+          
         </section>
 
         <section class="content-area" id="contentArea">
@@ -427,35 +772,44 @@
       </main>
     </div>
 
-    <footer class="player-bar">
-      <div class="player-bar-left">
-        <div class="now-thumb" id="playerThumb"><div class="now-thumb-fallback"><svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg></div></div>
-        <div class="now-meta">
-          <span class="now-title" id="playerTitle">未播放</span>
-          <span class="now-detail" id="playerDetail">请选择电台开始收听</span>
+    <footer class="player-shell" id="playerShell">
+      <div class="player-card">
+        <div class="player-top">
+          <span class="player-time" id="playerElapsed">00:00</span>
+          <div class="player-actions">
+            <div class="btn-timer-wrap">
+              <button type="button" class="ghost-btn" id="timerHistoryBtn" title="定时关闭与收听记录" onclick="openTimerHistoryModal()">
+                <svg viewBox="0 0 24 24"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10 10-4.5 10-10S17.5 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm.5-13H11v6l5.2 3.1.8-1.3-4.5-2.7V7z"/></svg>
+              </button>
+              <span class="timer-badge" id="timerBadge" style="display:none;"></span>
+            </div>
+            <button type="button" class="ghost-btn" id="expandBtn" title="展开 / 收起播放器" onclick="togglePlayerExpanded()">
+              <svg viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
+            </button>
+          </div>
         </div>
-      </div>
-      <div class="player-bar-center">
-        <div class="spectrum-slot idle" id="spectrumSlot"><canvas class="spectrum-canvas" id="spectrumCanvas" width="76" height="30"></canvas></div>
-        <button type="button" class="btn-play-round" id="playBtn" disabled onclick="togglePlay()">
-          <svg id="playIcon" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
-          <svg id="pauseIcon" viewBox="0 0 24 24" style="display:none;"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
-        </button>
-      </div>
-      <div class="player-bar-right">
-        <div class="volume-block">
-          <button type="button" class="btn-icon" id="muteBtn" onclick="toggleMute()" title="静音/取消静音">
-            <svg id="volIcon" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
-            <svg id="muteIcon" viewBox="0 0 24 24" style="display:none;"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg>
-          </button>
-          <input type="range" class="vol-slider" id="volSlider" min="0" max="100" value="100" oninput="onVolumeInput(this.value)">
+        <div class="now-well">
+          <div class="now-thumb" id="playerThumb"><div class="now-thumb-fallback"><svg viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg></div></div>
+          <div class="now-meta">
+            <span class="now-title" id="playerTitle">未播放</span>
+            <span class="now-detail" id="playerDetail">请选择电台开始收听</span>
+          </div>
+          <div class="spectrum-slot idle" id="spectrumSlot"><canvas class="spectrum-canvas" id="spectrumCanvas" width="76" height="30"></canvas></div>
         </div>
-        <div class="tools-divider"></div>
-        <div class="btn-timer-wrap">
-          <button type="button" class="btn-icon" id="timerHistoryBtn" title="定时关闭与收听记录" onclick="openTimerHistoryModal()">
-            <svg viewBox="0 0 24 24"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10 10-4.5 10-10S17.5 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm.5-13H11v6l5.2 3.1.8-1.3-4.5-2.7V7z"/></svg>
+        <div class="player-transport">
+          <button type="button" class="key-btn" id="playBtn" disabled onclick="togglePlay()">
+            <svg id="playIcon" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+            <svg id="pauseIcon" viewBox="0 0 24 24" style="display:none;"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
           </button>
-          <span class="timer-badge" id="timerBadge" style="display:none;"></span>
+          <div class="transport-actions">
+            <div class="volume-block">
+              <button type="button" class="ghost-btn" id="muteBtn" onclick="toggleMute()" title="静音/取消静音">
+                <svg id="volIcon" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+                <svg id="muteIcon" viewBox="0 0 24 24" style="display:none;"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg>
+              </button>
+              <input type="range" class="vol-slider" id="volSlider" min="0" max="100" value="100" oninput="onVolumeInput(this.value)">
+            </div>
+          </div>
         </div>
       </div>
     </footer>
@@ -571,16 +925,16 @@
     const CONTINENT_IDS = ['asia','europe','africa','north-america','central-america-caribbean','south-america','oceania','antarctica'];
     const CONTINENT_NAMES_ZH = { asia:'亚洲', europe:'欧洲', africa:'非洲', 'north-america':'北美', 'central-america-caribbean':'中美与加勒比', 'south-america':'南美', oceania:'大洋洲', antarctica:'南极洲' };
     const CONTINENT_COUNTRY_CODES = {
-      africa: ['za','ng','eg','ke','et','gh','tz','ug','dz','ma'],
-      asia: ['cn','hk','mo','tw','jp','kr','in','id','sa','ir','tr','pk','th','vn','my','sg','ph'],
-      europe: ['gb','de','fr','ru','it','es','nl','pl','ua','se','no','ch','at','be','ie','fi'],
-      'north-america': ['us','ca'],
-      'central-america-caribbean': ['mx','cu','do','gt','cr','pa','hn','jm'],
-      'south-america': ['br','ar','co','cl','pe','ve','ec','uy'],
-      oceania: ['au','nz','fj'],
-      antarctica: ['aq']
+      africa: ['za','ng','eg','ke','et','gh','tz','ug','dz','ma','ao','bf','bi','bj','bw','cd','cf','cg','ci','cm','cv','dj','eh','er','ga','gm','gn','gq','gw','km','lr','ls','ly','mg','ml','mr','mu','mw','mz','na','ne','re','rw','sc','sd','sh','sl','sn','so','ss','st','sz','td','tg','tn','zm','zw'],
+      asia: ['cn','hk','mo','tw','jp','kr','in','id','sa','ir','tr','pk','th','vn','my','sg','ph','ae','af','am','az','bd','bh','bn','bt','cc','cx','cy','ge','il','iq','jo','kg','kh','kp','kw','kz','la','lb','lk','mm','mn','mv','np','om','ps','qa','sy','tj','tl','tm','uz','ye'],
+      europe: ['gb','de','fr','ru','it','es','nl','pl','ua','se','no','ch','at','be','ie','fi','ad','al','ba','bg','by','cz','dk','ee','fo','gg','gi','gr','hr','hu','im','is','je','li','lt','lu','lv','mc','md','me','mk','mt','pt','ro','rs','si','sk','sm','va','xk'],
+      'north-america': ['us','ca','bm','gl','pm','um'],
+      'central-america-caribbean': ['mx','cu','do','gt','cr','pa','hn','jm','ag','ai','aw','bb','bq','bs','bz','cw','dm','gd','gp','ht','kn','ky','lc','mf','mq','ms','ni','pr','sv','sx','tc','tt','vc','vg','vi'],
+      'south-america': ['br','ar','co','cl','pe','ve','ec','uy','bo','fk','gf','gy','py','sr'],
+      oceania: ['au','nz','fj','as','ck','fm','gu','ki','mh','mp','nc','nf','nr','nu','pf','pg','pn','pw','sb','tk','to','tv','vu','wf','ws'],
+      antarctica: ['aq','tf']
     };
-    const ISO2_ZH_COUNTRY_NAMES = { cn:'中国',hk:'香港',tw:'台湾',mo:'澳门',us:'美国',gb:'英国',jp:'日本',kr:'韩国',fr:'法国',de:'德国',ca:'加拿大',au:'澳大利亚',nl:'荷兰',it:'意大利',es:'西班牙',ru:'俄罗斯',br:'巴西',in:'印度',sg:'新加坡',th:'泰国',my:'马来西亚',id:'印度尼西亚',mx:'墨西哥',ch:'瑞士',se:'瑞典',no:'挪威',fi:'芬兰',dk:'丹麦',be:'比利时',at:'奥地利',za:'南非',ng:'尼日利亚',eg:'埃及',ke:'肯尼亚',et:'埃塞俄比亚',gh:'加纳',tz:'坦桑尼亚',ug:'乌干达',dz:'阿尔及利亚',ma:'摩洛哥',sa:'沙特阿拉伯',ir:'伊朗',tr:'土耳其',pk:'巴基斯坦',vn:'越南',ph:'菲律宾',ar:'阿根廷',co:'哥伦比亚',cl:'智利',pe:'秘鲁',ve:'委内瑞拉',ec:'厄瓜多尔',uy:'乌拉圭',nz:'新西兰',fj:'斐济',do:'多米尼加',gt:'危地马拉',cr:'哥斯达黎加',pa:'巴拿马',hn:'洪都拉斯',jm:'牙买加',cu:'古巴',aq:'南极洲' };
+    const ISO2_ZH_COUNTRY_NAMES = { cn:'中国', hk:'香港', tw:'台湾', mo:'澳门', us:'美国', gb:'英国', jp:'日本', kr:'韩国', fr:'法国', de:'德国', ca:'加拿大', au:'澳大利亚', nl:'荷兰', it:'意大利', es:'西班牙', ru:'俄罗斯', br:'巴西', in:'印度', sg:'新加坡', th:'泰国', my:'马来西亚', id:'印度尼西亚', mx:'墨西哥', ch:'瑞士', se:'瑞典', no:'挪威', fi:'芬兰', dk:'丹麦', be:'比利时', at:'奥地利', za:'南非', ng:'尼日利亚', eg:'埃及', ke:'肯尼亚', et:'埃塞俄比亚', gh:'加纳', tz:'坦桑尼亚', ug:'乌干达', dz:'阿尔及利亚', ma:'摩洛哥', sa:'沙特阿拉伯', ir:'伊朗', tr:'土耳其', pk:'巴基斯坦', vn:'越南', ph:'菲律宾', ar:'阿根廷', co:'哥伦比亚', cl:'智利', pe:'秘鲁', ve:'委内瑞拉', ec:'厄瓜多尔', uy:'乌拉圭', nz:'新西兰', fj:'斐济', do:'多米尼加', gt:'危地马拉', cr:'哥斯达黎加', pa:'巴拿马', hn:'洪都拉斯', jm:'牙买加', cu:'古巴', aq:'南极洲', ad:'安道尔', ae:'阿联酋', af:'阿富汗', ag:'安提瓜和巴布达', ai:'安圭拉', al:'阿尔巴尼亚', am:'亚美尼亚', ao:'安哥拉', as:'美属萨摩亚', aw:'阿鲁巴', az:'阿塞拜疆', ba:'波黑', bb:'巴巴多斯', bd:'孟加拉国', bf:'布基纳法索', bg:'保加利亚', bh:'巴林', bi:'布隆迪', bj:'贝宁', bl:'圣巴泰勒米', bm:'百慕大', bn:'文莱', bo:'玻利维亚', bq:'荷兰加勒比', bs:'巴哈马', bt:'不丹', bw:'博茨瓦纳', by:'白俄罗斯', bz:'伯利兹', cc:'科科斯群岛', cd:'刚果（金）', cf:'中非', cg:'刚果（布）', ci:'科特迪瓦', ck:'库克群岛', cm:'喀麦隆', cv:'佛得角', cw:'库拉索', cx:'圣诞岛', cy:'塞浦路斯', cz:'捷克', dj:'吉布提', dm:'多米尼克', ee:'爱沙尼亚', eh:'西撒哈拉', er:'厄立特里亚', fk:'福克兰群岛', fm:'密克罗尼西亚', fo:'法罗群岛', ga:'加蓬', gd:'格林纳达', ge:'格鲁吉亚', gf:'法属圭亚那', gg:'根西', gi:'直布罗陀', gl:'格陵兰', gm:'冈比亚', gn:'几内亚', gp:'瓜德罗普', gq:'赤道几内亚', gr:'希腊', gu:'关岛', gw:'几内亚比绍', gy:'圭亚那', hr:'克罗地亚', ht:'海地', hu:'匈牙利', ie:'爱尔兰', il:'以色列', im:'马恩岛', io:'英属印度洋领地', iq:'伊拉克', is:'冰岛', je:'泽西', jo:'约旦', kg:'吉尔吉斯斯坦', kh:'柬埔寨', ki:'基里巴斯', km:'科摩罗', kn:'圣基茨和尼维斯', kp:'朝鲜', kw:'科威特', ky:'开曼群岛', kz:'哈萨克斯坦', la:'老挝', lb:'黎巴嫩', lc:'圣卢西亚', li:'列支敦士登', lk:'斯里兰卡', lr:'利比里亚', ls:'莱索托', lt:'立陶宛', lu:'卢森堡', lv:'拉脱维亚', ly:'利比亚', mc:'摩纳哥', md:'摩尔多瓦', me:'黑山', mf:'法属圣马丁', mg:'马达加斯加', mh:'马绍尔群岛', mk:'北马其顿', ml:'马里', mm:'缅甸', mn:'蒙古', mp:'北马里亚纳群岛', mq:'马提尼克', mr:'毛里塔尼亚', ms:'蒙特塞拉特', mt:'马耳他', mu:'毛里求斯', mv:'马尔代夫', mw:'马拉维', mz:'莫桑比克', na:'纳米比亚', nc:'新喀里多尼亚', ne:'尼日尔', nf:'诺福克岛', ni:'尼加拉瓜', np:'尼泊尔', nr:'瑙鲁', nu:'纽埃', om:'阿曼', pf:'法属波利尼西亚', pg:'巴布亚新几内亚', pl:'波兰', pm:'圣皮埃尔和密克隆', pn:'皮特凯恩群岛', pr:'波多黎各', ps:'巴勒斯坦', pt:'葡萄牙', pw:'帕劳', py:'巴拉圭', qa:'卡塔尔', re:'留尼汪', ro:'罗马尼亚', rs:'塞尔维亚', rw:'卢旺达', sb:'所罗门群岛', sc:'塞舌尔', sd:'苏丹', sh:'圣赫勒拿', si:'斯洛文尼亚', sk:'斯洛伐克', sl:'塞拉利昂', sm:'圣马力诺', sn:'塞内加尔', so:'索马里', sr:'苏里南', ss:'南苏丹', st:'圣多美和普林西比', sv:'萨尔瓦多', sx:'荷属圣马丁', sy:'叙利亚', sz:'斯威士兰', tc:'特克斯和凯科斯群岛', td:'乍得', tf:'法属南部领地', tg:'多哥', tj:'塔吉克斯坦', tk:'托克劳', tl:'东帝汶', tm:'土库曼斯坦', tn:'突尼斯', to:'汤加', tt:'特立尼达和多巴哥', tv:'图瓦卢', ua:'乌克兰', um:'美国本土外小岛屿', uz:'乌兹别克斯坦', va:'梵蒂冈', vc:'圣文森特和格林纳丁斯', vg:'英属维尔京群岛', vi:'美属维尔京群岛', vu:'瓦努阿图', wf:'瓦利斯和富图纳', ws:'萨摩亚', xk:'科索沃', ye:'也门', yt:'马约特', zm:'赞比亚', zw:'津巴布韦' };
     const THEME_ACCENT_PALETTE = ['#e11d48','#f43f5e','#ec4899','#d946ef','#a855f7','#7c3aed','#6366f1','#3b82f6','#0ea5e9','#06b6d4','#14b8a6','#10b981','#22c55e','#84cc16','#eab308','#f97316','#fb923c','#f87171','#3d8bfd','#1e40af','#1d4ed8','#172554','#312e81','#4c1d95'];
     const VINYL_DISC_BACKGROUNDS = {
       black: 'radial-gradient(circle at 35% 30%, #2d3038 0%, #12141a 42%, #0a0b0f 100%)',
@@ -599,6 +953,7 @@
     const KEY_VINYL_SPEED = 'net-redio-vinyl-spin-speed';
     const KEY_TONEARM = 'net-redio-show-tonearm';
     const KEY_SPECTRUM = 'net-redio-show-spectrum';
+    const KEY_PLAYER_EXPANDED = 'net-redio-player-expanded';
 
     /* ===================== 状态 ===================== */
     let ALL_STATIONS = [];
@@ -607,9 +962,13 @@
     let currentStation = null;
     let isPlaying = false;
     let isMuted = false;
+    let playStartedAt = 0;
+    let playAccumMs = 0;
+    let elapsedTicker = 0;
+    let specBgCache = '';
     let currentVolume = 100;
-    let currentTheme = localStorage.getItem(KEY_THEME) || 'dark';
-    let currentAccent = localStorage.getItem(KEY_ACCENT) || '#3d8bfd';
+    let currentTheme = localStorage.getItem(KEY_THEME) || 'light';
+    let currentAccent = localStorage.getItem(KEY_ACCENT) || '#0f8f68';
     let vinylBaseColor = localStorage.getItem(KEY_VINYL_COLOR) || 'black';
     let vinylSpinSpeed = localStorage.getItem(KEY_VINYL_SPEED) || 'default';
     let showTonearm = localStorage.getItem(KEY_TONEARM) !== '0';
@@ -723,7 +1082,7 @@
       const avatar = document.createElement('div');
       avatar.className = 'card-avatar';
       if (cover) avatar.style.backgroundImage = 'url(' + JSON.stringify(cover) + ')';
-      avatar.innerHTML = '<span class="card-live">LIVE</span>';
+      avatar.innerHTML = (cover ? '' : '<svg class="card-avatar-icon" viewBox="0 0 24 24"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>') + '<span class="card-live">LIVE</span>';
       card.appendChild(avatar);
 
       const body = document.createElement('div');
@@ -816,6 +1175,8 @@
         if (light) light.style.display = 'none';
       }
       applyAccent(currentAccent);
+      refreshSpecBg();
+      mapDraw();
     }
     function toggleTheme() { applyTheme(currentTheme === 'dark' ? 'light' : 'dark'); }
     function applyAccent(hex) {
@@ -824,7 +1185,8 @@
       const rgb = hexToRgb(hex);
       const root = document.documentElement;
       root.style.setProperty('--accent', hex);
-      root.style.setProperty('--accent-dim', 'rgba(' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',0.16)');
+      root.style.setProperty('--accent-dim', 'rgba(' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',0.12)');
+      root.style.setProperty('--accent-soft', 'rgba(' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',0.11)');
       root.style.setProperty('--card-active-border', 'rgba(' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',0.4)');
       renderAccentPalette();
     }
@@ -864,6 +1226,14 @@
     /* ===================== 播放状态与 UI ===================== */
     function setPlayingState(playing) {
       isPlaying = playing;
+      if (playing && !playStartedAt) {
+        playStartedAt = Date.now();
+        startElapsedTicker();
+      } else if (!playing && playStartedAt) {
+        playAccumMs += Date.now() - playStartedAt;
+        playStartedAt = 0;
+        stopElapsedTicker();
+      }
       const playIcon = document.getElementById('playIcon');
       const pauseIcon = document.getElementById('pauseIcon');
       const disc = document.getElementById('vinylDisc');
@@ -921,6 +1291,8 @@
     function playStation(station) {
       if (!station) return;
       currentStation = station;
+      resetElapsed();
+      mapFocusStation(station);
       recordListenHistory(station);
       updateStageUI(station);
       updatePlayerBarUI(station);
@@ -1038,7 +1410,7 @@
       }
       specIdleDrawn = !isPlaying;
       const w = spectrumCanvas.width, h = spectrumCanvas.height;
-      spectrumCtx.fillStyle = '#0c0e14';
+      spectrumCtx.fillStyle = specBgCache || '#1c1e21';
       spectrumCtx.fillRect(0, 0, w, h);
       const padX = w * 0.05, padY = h * 0.08;
       const innerW = w - padX * 2, innerH = h - padY * 2;
@@ -1179,12 +1551,398 @@
         if (aboutCountEl) aboutCountEl.textContent = '已收录电台：' + list.length + ' 个';
         renderContinentNav();
         renderStationsGrid();
+        mapSetStations(list);
+      }
+    };
+    // 大名单分片到达：先累积，最后一片到达后统一渲染（避免 1 万条整包注入卡顿）
+    window.__appendStations = function (list, isLast) {
+      if (Array.isArray(list) && list.length > 0) {
+        ALL_STATIONS = ALL_STATIONS.concat(list);
+        const countEl = document.getElementById('sidebarCount');
+        const aboutCountEl = document.getElementById('aboutStationCount');
+        if (countEl) countEl.textContent = '免费流媒体 · ' + ALL_STATIONS.length + ' 电台';
+        if (aboutCountEl) aboutCountEl.textContent = '已收录电台：' + ALL_STATIONS.length + ' 个';
+      }
+      if (isLast) {
+        renderContinentNav();
+        renderStationsGrid();
+        mapSetStations(ALL_STATIONS);
       }
     };
 
-    /* ===================== 初始化 ===================== */
+    /* ===================== 播放器面板：计时 / 展开态 / 频谱底色 ===================== */
+    function refreshSpecBg() {
+      try {
+        specBgCache = getComputedStyle(document.documentElement).getPropertyValue('--spec-bg').trim() || '#1c1e21';
+      } catch (e) { specBgCache = '#1c1e21'; }
+    }
+    function formatElapsed(ms) {
+      const total = Math.max(0, Math.floor(ms / 1000));
+      const m = Math.floor(total / 60);
+      const s = total % 60;
+      return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+    }
+    function updateElapsedLabel() {
+      const el = document.getElementById('playerElapsed');
+      if (!el) return;
+      const live = playStartedAt ? Date.now() - playStartedAt : 0;
+      el.textContent = formatElapsed(playAccumMs + live);
+    }
+    function startElapsedTicker() {
+      if (elapsedTicker) clearInterval(elapsedTicker);
+      updateElapsedLabel();
+      elapsedTicker = setInterval(updateElapsedLabel, 1000);
+    }
+    function stopElapsedTicker() {
+      if (elapsedTicker) { clearInterval(elapsedTicker); elapsedTicker = 0; }
+      updateElapsedLabel();
+    }
+    function resetElapsed() {
+      playAccumMs = 0;
+      playStartedAt = isPlaying ? Date.now() : 0;
+      updateElapsedLabel();
+    }
+    function applyPlayerExpanded(expanded, persist) {
+      const shell = document.getElementById('playerShell');
+      const btn = document.getElementById('expandBtn');
+      if (shell) shell.classList.toggle('collapsed', !expanded);
+      if (btn) btn.classList.toggle('active', expanded);
+      if (persist) { try { localStorage.setItem(KEY_PLAYER_EXPANDED, expanded ? '1' : '0'); } catch (e) {} }
+    }
+    function togglePlayerExpanded() {
+      const shell = document.getElementById('playerShell');
+      applyPlayerExpanded(!!(shell && shell.classList.contains('collapsed')), true);
+    }
+
+        /* ===================== 3D 地球：直接复用 radiocast.co 的方案 =====================
+       MapLibre GL（v5，球体投影）+ Carto Positron / Dark Matter 底图 +
+       电台圆点图层（颜色/半径/描边/不透明度全部照抄原版表达式）+ 当前台脉冲。
+       唯一改动：底图拉取的是同两个公开 style.json，交互参数与原版一致。 */
+    const RC_STYLE = {
+      light: 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',
+      dark: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+    };
+
+    const MAP = {
+      map: null, ready: false, theme: 'light',
+      stations: [], features: [], byId: {}, active: null,
+      epoch: Date.now(), idleSince: Date.now(), switching: false,
+      pulse: 0, spin: 0, warned: false,
+    };
+
+    function mapAccent() {
+      const v = getComputedStyle(document.documentElement).getPropertyValue('--accent');
+      return (v || '').trim() || '#0f8f68';
+    }
+
+    function mapTheme() {
+      return document.documentElement.classList.contains('theme-light') ? 'light' : 'dark';
+    }
+
+    function mapSelectedExpr() {
+      const id = MAP.active ? String(MAP.active.stationuuid || '') : '';
+      return ['==', ['get', 'stationuuid'], id];
+    }
+
+    // 原版 stations 图层的 paint（逐项照抄 radiocast 的表达式）
+    function mapStationPaint(theme) {
+      const sel = mapSelectedExpr();
+      const dark = theme === 'dark';
+      return {
+        'circle-color': ['case', ['==', ['get', 'isFavorite'], true], '#FF3366',
+          ['case', sel, 'transparent', dark ? '#AAB1BA' : '#59636E']],
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 0, 2.15, 2, 2.55, 5, 3.6, 22, 8],
+        'circle-stroke-width': ['interpolate', ['linear'], ['zoom'],
+          0, ['case', sel, 0, 0.15], 5, ['case', sel, 0, 0.45], 22, ['case', sel, 0, 1]],
+        'circle-stroke-color': dark ? '#000000' : '#FFFFFF',
+        'circle-stroke-opacity': 0.5,
+        'circle-opacity': ['interpolate', ['linear'], ['zoom'],
+          0, ['case', sel, 0, 0.62], 5, ['case', sel, 0, 0.7], 22, ['case', sel, 0, 0.84]],
+      };
+    }
+
+    const MAP_PAINT_KEYS = ['circle-color', 'circle-radius', 'circle-stroke-width', 'circle-stroke-color', 'circle-stroke-opacity', 'circle-opacity'];
+
+    function mapStationFeatures(list) {
+      const out = [];
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        const lat = Number(s.lat), lng = Number(s.lng);
+        if (!isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) continue;
+        out.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [lng, lat] },
+          properties: {
+            stationuuid: s.stationuuid, name: s.name, country: s.country,
+            genre: s.genre, isFavorite: false,
+          },
+        });
+      }
+      return out;
+    }
+
+    function mapApplyStationPaint() {
+      const m = MAP.map;
+      if (!m || !m.getLayer('stations')) return;
+      const paint = mapStationPaint(mapTheme());
+      for (let i = 0; i < MAP_PAINT_KEYS.length; i++) {
+        const k = MAP_PAINT_KEYS[i];
+        m.setPaintProperty('stations', k, paint[k]);
+      }
+    }
+
+    function mapSyncSelected() {
+      const m = MAP.map;
+      if (!m) return;
+      const src = m.getSource('selected-station');
+      if (!src) return;
+      const s = MAP.active;
+      const lat = s ? Number(s.lat) : NaN, lng = s ? Number(s.lng) : NaN;
+      if (!s || !isFinite(lat) || !isFinite(lng)) {
+        src.setData({ type: 'FeatureCollection', features: [] });
+        return;
+      }
+      src.setData({
+        type: 'FeatureCollection',
+        features: [{
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [lng, lat] },
+          properties: { stationuuid: s.stationuuid },
+        }],
+      });
+      const accent = mapAccent();
+      if (m.getLayer('selected-station-pulse')) m.setPaintProperty('selected-station-pulse', 'circle-color', accent);
+      if (m.getLayer('selected-station')) {
+        m.setPaintProperty('selected-station', 'circle-color', accent);
+        m.setPaintProperty('selected-station', 'circle-stroke-color', accent);
+      }
+    }
+
+    function mapInstallLayers(theme) {
+      const m = MAP.map;
+      if (!m) return;
+      ['selected-station-pulse', 'selected-station', 'stations'].forEach(function (id) {
+        if (m.getLayer(id)) { try { m.removeLayer(id); } catch (e) {} }
+      });
+      ['selected-station', 'stations'].forEach(function (id) {
+        if (m.getSource(id)) { try { m.removeSource(id); } catch (e) {} }
+      });
+      m.addSource('stations', { type: 'geojson', data: { type: 'FeatureCollection', features: MAP.features } });
+      m.addLayer({ id: 'stations', type: 'circle', source: 'stations', paint: mapStationPaint(theme) });
+      m.addSource('selected-station', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      m.addLayer({
+        id: 'selected-station-pulse', type: 'circle', source: 'selected-station',
+        paint: { 'circle-color': mapAccent(), 'circle-radius': 25, 'circle-opacity': 0.15, 'circle-blur': 0.5 },
+      });
+      m.addLayer({
+        id: 'selected-station', type: 'circle', source: 'selected-station',
+        paint: {
+          'circle-color': mapAccent(), 'circle-radius': 6, 'circle-stroke-width': 2,
+          'circle-stroke-color': mapAccent(), 'circle-opacity': 0.9,
+        },
+      });
+      m.off('click', 'stations', mapOnStationClick);
+      m.on('click', 'stations', mapOnStationClick);
+      m.on('mousemove', 'stations', function () { m.getCanvas().style.cursor = 'pointer'; });
+      m.on('mouseleave', 'stations', function () { m.getCanvas().style.cursor = ''; });
+      mapSyncSelected();
+      mapApplyStationPaint();
+    }
+
+    function mapOnStationClick(ev) {
+      const f = ev.features && ev.features[0];
+      if (!f) return;
+      const st = MAP.byId[f.properties.stationuuid];
+      if (st) playStation(st);
+    }
+
+    // 当前台脉冲：原版 2s 正弦，半径 16→24，透明度 0.28→0.06
+    function mapPulseLoop() {
+      MAP.pulse = requestAnimationFrame(mapPulseLoop);
+      const m = MAP.map;
+      if (!m || !MAP.ready || document.hidden) return;
+      const now = Date.now();
+      if (now - MAP.lastPulseAt < 50) return; // 约 20fps，省电
+      MAP.lastPulseAt = now;
+      const period = 2000;
+      const t = (now - MAP.epoch) % period;
+      const s = 0.5 + 0.5 * Math.sin(t / period * Math.PI * 2);
+      const r = 16 + s * 8;
+      const op = Math.max(0.06, 0.28 - (r - 16) / 160);
+      if (!m.getLayer('selected-station-pulse')) return;
+      try {
+        m.setPaintProperty('selected-station-pulse', 'circle-radius', r);
+        m.setPaintProperty('selected-station-pulse', 'circle-opacity', op);
+      } catch (e) {}
+    }
+
+    // 空闲自转：原版每帧经度 +0.02，zoom<3.2 且 5 秒没操作
+    function mapSpinLoop() {
+      MAP.spin = requestAnimationFrame(mapSpinLoop);
+      const m = MAP.map;
+      if (!m || !MAP.ready || MAP.switching || document.hidden) return;
+      const now = Date.now();
+      if (now - MAP.lastSpinAt < 66) return; // 约 15fps
+      MAP.lastSpinAt = now;
+      if (m.isMoving() || m.getZoom() >= 3.2) return;
+      if (MAP.active) return; // 选中电台时不转，避免球体把正在播放的点转走
+      if (now - MAP.idleSince < 5000) return;
+      const c = m.getCenter();
+      m.jumpTo({ center: [c.lng + 0.02, c.lat] });
+    }
+
+    function mapAfterStyle() {
+      const m = MAP.map;
+      if (!m) return;
+      try { m.setProjection({ type: 'globe' }); } catch (e) {}
+      try { m.setSky({ 'atmosphere-blend': 0 }); } catch (e) {}
+    }
+
+    function mapCheckTheme() {
+      const m = MAP.map;
+      if (!m || !MAP.ready || MAP.switching) return;
+      const theme = mapTheme();
+      if (theme === MAP.theme) return;
+      MAP.switching = true;
+      MAP.theme = theme;
+      const c = m.getCenter(), z = m.getZoom(), b = m.getBearing(), p = m.getPitch();
+      m.once('style.load', function () {
+        m.jumpTo({ center: c, zoom: z, bearing: b, pitch: p });
+        mapAfterStyle();
+        mapInstallLayers(theme);
+        // 脉冲循环会持续 setPaintProperty，地图永远进不了 idle，这里用定时器收尾
+        setTimeout(function () { MAP.switching = false; }, 160);
+      });
+      try {
+        m.setStyle(theme === 'dark' ? RC_STYLE.dark : RC_STYLE.light, { diff: false });
+      } catch (e) {
+        MAP.switching = false;
+      }
+    }
+
+    function mapShowError(text) {
+      const hint = document.getElementById('mapNoData');
+      if (hint) { hint.textContent = text; hint.style.display = 'flex'; }
+    }
+
+    function mapInit() {
+      const host = document.getElementById('globeMap');
+      if (!host || MAP.map) return;
+      if (!window.maplibregl) {
+        console.warn('maplibregl 未定义：vendor/maplibre-gl.js 未内联进 HTML');
+        mapShowError('地图组件未加载');
+        return;
+      }
+      MAP.theme = mapTheme();
+      let m;
+      try {
+        m = new maplibregl.Map({
+          container: host,
+          style: MAP.theme === 'dark' ? RC_STYLE.dark : RC_STYLE.light,
+          center: [12, 22],
+          zoom: 1.4,
+          renderWorldCopies: true,
+          maxZoom: 20,
+          minZoom: 0.8,
+          attributionControl: false,
+          fadeDuration: 0,
+          antialias: true,
+          maxPitch: 85,
+          bearing: 0,
+          pitch: 0,
+        });
+      } catch (e) {
+        mapShowError('WebGL 不可用');
+        return;
+      }
+      MAP.map = m;
+      m.on('style.load', function () {
+        mapAfterStyle();
+        if (MAP.ready) mapInstallLayers(mapTheme());
+      });
+      m.on('load', function () {
+        MAP.ready = true;
+        MAP.epoch = Date.now();
+        mapAfterStyle();
+        mapInstallLayers(mapTheme());
+      });
+      m.on('error', function (ev) {
+        if (MAP.warned) return;
+        MAP.warned = true;
+        console.warn('map error', ev && ev.error);
+        setTimeout(function () {
+          if (!MAP.ready) mapShowError('底图加载失败（需联网）');
+        }, 12000);
+      });
+      ['mousedown', 'wheel', 'touchstart', 'dragstart', 'zoomstart'].forEach(function (name) {
+        m.on(name, function () { MAP.idleSince = Date.now(); });
+      });
+      mapPulseLoop();
+      mapSpinLoop();
+    }
+
+    function mapSetStations(list) {
+      MAP.stations = list || [];
+      MAP.byId = {};
+      for (let i = 0; i < MAP.stations.length; i++) {
+        const s = MAP.stations[i];
+        if (s && s.stationuuid) MAP.byId[s.stationuuid] = s;
+      }
+      MAP.features = mapStationFeatures(MAP.stations);
+      if (currentStation) MAP.active = MAP.byId[currentStation.stationuuid] || null;
+      if (MAP.ready) {
+        const src = MAP.map.getSource('stations');
+        if (src) src.setData({ type: 'FeatureCollection', features: MAP.features });
+        mapSyncSelected();
+        mapApplyStationPaint();
+      }
+    }
+
+    function mapFocusStation(station) {
+      if (!station) return;
+      MAP.active = station;
+      mapSyncSelected();
+      mapApplyStationPaint();
+      const m = MAP.map;
+      if (!m || !MAP.ready) return;
+      const lng = Number(station.lng), lat = Number(station.lat);
+      if (!isFinite(lng) || !isFinite(lat)) return;
+      MAP.idleSince = Date.now();
+      const z = Math.max(m.getZoom(), 2.2);
+      m.flyTo({
+        center: [lng, lat],
+        zoom: Math.min(z + 0.6, 6),
+        duration: 1600,
+        curve: 1.42,
+        essential: true,
+        padding: { top: 28, bottom: 28, left: 28, right: 28 },
+      });
+    }
+
+    function mapFollowPlaying() {
+      const st = MAP.active || currentStation;
+      if (st) mapFocusStation(st);
+    }
+
+    function mapZoomBy(factor) {
+      const m = MAP.map;
+      if (!m) return;
+      MAP.idleSince = Date.now();
+      m.easeTo({ zoom: m.getZoom() + Math.log(factor) / Math.LN2, duration: 260 });
+    }
+
+    function mapDraw() {
+      if (!MAP.map) return;
+      try { MAP.map.resize(); } catch (e) {}
+      mapCheckTheme();
+    }
+
+/* ===================== 初始化 ===================== */
     function init() {
       applyTheme(currentTheme);
+      refreshSpecBg();
+      applyPlayerExpanded(localStorage.getItem(KEY_PLAYER_EXPANDED) !== '0', false);
+      mapInit();
       applyVinylAppearance();
       updateFavBadge();
       renderContinentNav();
@@ -1197,5 +1955,6 @@
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
     else init();
   </script>
+          
 </body>
 </html>
