@@ -1,8 +1,42 @@
 {
-  "name": "LocalDNS",
-  "icon": "shield.lefthalf.filled",
-  "color": "#6366f1",
-  "version": "1.15.37",
-  "author": "vcncv",
-  "description": "本地 DNS 与安全服务系统，v1.15.37 彻底解决后台运行假活挂起与 Surge 节点引导死锁：1) ProcessGuardian 校验 HttpServer/HTTPS 9443 真实运行态并接入 /health 环回探活，连续失败自动清理定时器并原地重建端口；2) SurgeService.refreshProxyBootstrapHosts 支持从 [Proxy Group] policy-path 外部订阅自动提取全部代理节点域名写入 proxy_bootstrap，解除「节点域名↔境外 DoH」死锁；3) DnsResolver 为 SingleFlight 增加 9.5s 硬超时、CNAME 深度与环路保护并收紧境外超时；4) /dns-query 补全 Content-Length 与 Connection: close，SpeedChecker 增加全局并发信号量；构建号 20261130。"
+  "name" : "LocalDNS",
+  "localizedNames" : {
+    "ru" : "",
+    "de" : "",
+    "pt" : "",
+    "fr" : "",
+    "es" : "",
+    "zh" : "",
+    "ja" : "",
+    "it" : "",
+    "en" : ""
+  },
+  "iconImage" : "",
+  "version" : "1.15.39",
+  "permissions" : null,
+  "color" : "#6366f1",
+  "contributors" : [
+
+  ],
+  "icon" : "shield.lefthalf.filled",
+  "description" : "本地 DNS 与安全服务系统，v1.15.39 修复境外解析双点失效与代理节点全灭死锁：Unified Hub 编译时保护解析器自身上游域名并过滤模块带入的 DOMAIN,dns.google,REJECT 规则；google_doh 改为 IP 型 8.8.4.4 端点摆脱 dns.google 域名依赖；cp.cloudflare.com 静态引导解析，Surge 节点测速不再依赖境外上游；境外回落步超时提至 4s 并新增直连 TCP DNS 应急回落与 IP 型境外备用上游；构建号 20261217。",
+  "remoteResource" : null,
+  "remoteDefinitionId" : null,
+  "entry" : "index.tsx",
+  "intentInputTypes" : [
+
+  ],
+  "author" : null,
+  "runInApp" : false,
+  "localizedDescriptions" : {
+    "ru" : "",
+    "de" : "",
+    "pt" : "",
+    "fr" : "",
+    "es" : "",
+    "zh" : "",
+    "ja" : "",
+    "it" : "",
+    "en" : ""
+  }
 }

@@ -63,6 +63,71 @@ function isValidSurgeMitmHost(host: string): boolean {
   return true;
 }
 
+/** 解析器自身上游域名保护：模块 REJECT 规则不得拦截解析器依赖的 DoH 主机 */
+const BUILTIN_RESOLVER_UPSTREAM_HOSTS = [
+  'dns.google',
+  'cloudflare-dns.com',
+  'one.one.one.one',
+  'dns.quad9.net',
+  'dns.alidns.com',
+  'doh.pub',
+  'dot.pub',
+];
+
+export function getResolverProtectedHosts(): Set<string> {
+  const hosts = new Set<string>(BUILTIN_RESOLVER_UPSTREAM_HOSTS);
+  try {
+    const cfg: any = Store.get().getUpstreamConfig();
+    for (const group of ['domestic', 'foreign', 'foreign_ecs', 'proxy']) {
+      const list = Array.isArray(cfg?.[group]) ? cfg[group] : [];
+      for (const node of list) {
+        const raw = String(node?.addr || '').trim().toLowerCase();
+        if (!raw) continue;
+        let host = raw.replace(/^[a-z0-9]+:\/\//i, '').split('/')[0];
+        host = host.replace(/:\d+$/, '');
+        if (!host) continue;
+        if (/^[0-9.]+$/.test(host) || host.includes(':') || host.startsWith('[')) continue;
+        hosts.add(host);
+      }
+    }
+  } catch {}
+  return hosts;
+}
+
+function isProtectedUpstreamHost(host: string, protectedHosts: Set<string>): boolean {
+  const h = host.toLowerCase().replace(/\.$/, '');
+  for (const p of protectedHosts) {
+    if (h === p || h.endsWith('.' + p)) return true;
+  }
+  return false;
+}
+
+/** 判断一行 Surge [Rule] 是否以 REJECT 拦截解析器自身上游域名 */
+export function isRuleRejectingProtectedUpstream(line: string, protectedHosts: Set<string>): boolean {
+  const parts = line.split(',').map((p) => p.trim());
+  if (parts.length < 2) return false;
+  const isReject = parts.some((p) => /^REJECT/i.test(p));
+  if (!isReject) return false;
+  const type = parts[0].toUpperCase();
+  const pattern = parts[1].toLowerCase().replace(/^["']|["']$/g, '');
+  if (type === 'DOMAIN' || type === 'DOMAIN-SUFFIX') {
+    return isProtectedUpstreamHost(pattern, protectedHosts);
+  }
+  if (type === 'DOMAIN-KEYWORD') {
+    if (!pattern || pattern.length < 3) return false;
+    for (const p of protectedHosts) {
+      if (p.includes(pattern)) return true;
+    }
+    return false;
+  }
+  // 逻辑规则（AND/OR）等：文本中出现受保护域名且动作是 REJECT
+  for (const p of protectedHosts) {
+    const escaped = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(^|[^a-z0-9.-])${escaped}($|[^a-z0-9-])`, 'i').test(line)) return true;
+  }
+  return false;
+}
+
 /**
  * MITM 收敛（2026-11-12）
  *
@@ -764,6 +829,7 @@ export class SurgeService {
     // 1. 提取参数 Schema、描述与默认值
     const meta = parseModuleArgumentsMeta(rawText);
     const effectiveArgs = { ...meta.defaultValues, ...(userArguments || {}) };
+    const protectedHosts = getResolverProtectedHosts();
 
     // 2. 先行执行全局宏文本替换
     const renderedText = renderModuleTemplate(rawText, effectiveArgs);
@@ -810,6 +876,8 @@ export class SurgeService {
       // 2. 标记了 extended-matching 的规则属于七层/TLS解密后扩展匹配，必须留在 Surge [Rule] 中，严禁在 DNS 层面一枪打死，否则相关域名的脚本和 Mock 全部落空！
       // 3. 四层端口规则 (DEST-PORT)、逻辑规则 (AND/OR)、非 REJECT 的分流规则，也完整保留至七层 Hub 调度
       if (currentSection === 'Rule') {
+        // 解析器自身上游域名保护：模块里的 REJECT 规则不得拦截 dns.google 等 DoH 主机
+        if (isRuleRejectingProtectedUpstream(line, protectedHosts)) continue;
         const parts = line.split(',').map((p) => p.trim());
         if (parts.length >= 2) {
           const type = parts[0].toUpperCase();
@@ -1018,6 +1086,13 @@ export class SurgeService {
 
     await this.db.saveModule(moduleObj);
     await this.db.saveModuleRules(id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings);
+    if (/\/scripts\/youtube\/(?:response|ump|request|key)\.js/i.test(rawContent)) {
+      try {
+        await this.mirrorYouTubeScripts(true);
+      } catch (e) {
+        console.warn('[importModule] mirrorYouTubeScripts failed:', e);
+      }
+    }
     await this.reloadDnsBlockCache();
     this.scheduleSurgeSync();
     return parsed;
@@ -1133,10 +1208,15 @@ export class SurgeService {
 
     // [Rule] (四层端口拦截如 DEST-PORT，以及非 REJECT 规则如 DOMAIN,bsbsb.top,DIRECT/PROXY)
     const hubRules = httpRules.filter((r) => r.rule_type === 'rule');
+    const protectedHosts = getResolverProtectedHosts();
     sections.push('[Rule]');
     // 关键红线：拦截 QUIC (UDP 443)，迫使客户端回退 TCP 以便 MITM 解密与去广告脚本介入（最高优先级）
     sections.push('# 拦截 QUIC (UDP 443)，迫使客户端回退 TCP 以便 MITM 解密与脚本去广告');
     sections.push('AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP');
+    // 解析器自举保护：53/853 直连，代理节点全挂时仍保留直连 DNS 通道用于恢复
+    sections.push('# --- DNS 自举通道直连（避免代理故障时境外解析无法恢复）---');
+    sections.push('DEST-PORT,53,DIRECT');
+    sections.push('DEST-PORT,853,DIRECT');
     // 关键架构保障：YouTube 媒体流与核心节点置顶直达代理（优先于任何规则集与本地 DNS）
     // 杜绝 Surge 评估后续规则（如 block.list）时因检查 IP-CIDR 而强行触发本地 DNS 解析，
     // 彻底根除国内 DNS（AliDNS/DNSPod）对 googlevideo 返回 GFW 假 IP（Facebook/Dropbox 等）导致的频繁切源与报错。
@@ -1151,13 +1231,23 @@ export class SurgeService {
     if (hubRules.length > 0) {
       // 护栏：零域名规则一旦过宽（如 .*(ad|banner…).*）会把正常页面资源全 REJECT，
       // 曾导致 www.youtube.com 的 CSS/JS 被拦光、整页空白，这里在编译期直接拦住。
+      let skippedProtected = 0;
       for (const hr of hubRules) {
+        // 解析器自身上游保护：过滤模块带入的 DOMAIN,dns.google,REJECT 等规则，
+        // 否则 Surge 在 DNS 解析前直接拒绝，导致对应 DoH 节点永久死号。
+        if (isRuleRejectingProtectedUpstream(hr.pattern, protectedHosts)) {
+          skippedProtected++;
+          continue;
+        }
         const overbroad = isOverbroadRejectRule(hr.pattern);
         if (overbroad) {
           sections.push(`# [已拦截过宽规则] ${overbroad}`);
           continue;
         }
         sections.push(hr.pattern);
+      }
+      if (skippedProtected > 0) {
+        console.log(`[compile] 解析器上游保护：已跳过 ${skippedProtected} 条拦截上游域名的 REJECT 规则`);
       }
     }
     sections.push('');
@@ -1376,6 +1466,7 @@ export class SurgeService {
     const dnsRules: DnsRule[] = [];
     let currentSection = '';
     let hasArguments = false;
+    const protectedHosts = getResolverProtectedHosts();
 
     for (const rawLine of lines) {
       const line = rawLine.trim();
@@ -1393,6 +1484,10 @@ export class SurgeService {
 
       // [Rule] 区段脱水：仅剔除未带 extended-matching 的纯域名 REJECT 规则到 LocalDNS DNS 库
       if (currentSection === 'Rule') {
+        if (isRuleRejectingProtectedUpstream(line, protectedHosts)) {
+          cleanedLines.push(`# [LocalDNS 上游保护] ${line}`);
+          continue;
+        }
         const parts = line.split(',').map((p) => p.trim());
         if (parts.length >= 2) {
           const type = parts[0].toUpperCase();
@@ -2939,6 +3034,13 @@ export class SurgeService {
       };
       await this.db.saveModule(moduleObj);
       await this.db.saveModuleRules(id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings);
+      if (/\/scripts\/youtube\/(?:response|ump|request|key)\.js/i.test(text)) {
+        try {
+          await this.mirrorYouTubeScripts(true);
+        } catch (e) {
+          console.warn('[refreshModule] mirrorYouTubeScripts failed:', e);
+        }
+      }
       await this.reloadDnsBlockCache();
       this.scheduleSurgeSync();
       return { updated: true, changed, rules: parsed.httpRules.length + parsed.dnsRules.length, name: nextName };

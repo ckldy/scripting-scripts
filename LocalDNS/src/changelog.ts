@@ -25,6 +25,24 @@ export const UPDATE_NOTICE_SEEN_KEY = 'localdns_update_notice_seen_version';
 /** 新的在前；只有 version 与当前版本一致的那一条会被展示 */
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.15.39',
+    build: '20261217',
+    items: [
+      '修复境外解析双点失效：Unified Hub 编译时保护解析器自身上游域名，过滤模块带入的 DOMAIN,dns.google,REJECT 规则；google_doh 改为 IP 型 8.8.4.4 端点，彻底摆脱 dns.google 域名依赖',
+      '打破「境外 DNS 失败 → 代理节点测速全灭 → 境外 DoH 走代理也失败」死锁：cp.cloudflare.com 改为静态引导解析，节点测速不再依赖境外上游',
+      '境外回落步超时提至 4s 并限制总预算，新增直连 TCP DNS（1.1.1.1 / 9.9.9.9:53）最后一级应急回落；补充 1.0.0.1 / 8.8.8.8 / 9.9.9.9 IP 型境外备用上游',
+    ],
+  },
+  {
+    version: '1.15.38',
+    build: '20261206',
+    items: [
+      '修复 YouTube Enhance 模块完全不生效问题：上游 youtube-enhance.sgmodule 将脚本 argument 改为查询串格式（blockUpload=true&...），而旧版镜像脚本调用 JSON.parse($argument) 直接抛 SyntaxError 并静默调用 $done() 放行全部广告',
+      '同步升级本地 web/scripts/yt/{response,ump,request,key}.js 镜像至上游最新版，完美兼容查询串与 JSON 双格式 $argument',
+      '根治未来错位：在 importModule 与 refreshModule 刷新模块时自动联动调用 mirrorYouTubeScripts(true)，确保脚本镜像与模块参数模板始终一致',
+    ],
+  },
+  {
     version: '1.15.37',
     build: '20261130',
     items: [

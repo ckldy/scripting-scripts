@@ -1,5 +1,6 @@
 import { Path, Script } from 'scripting';
 import { SurgeService } from '../src/surge-service';
+import { SurgeDatabase } from '../src/surge-db';
 import { DnsResolver } from '../src/resolver';
 import { DiversionEngine } from '../src/diversion';
 import { AdGuardEngine } from '../src/adguard';
@@ -75,14 +76,19 @@ async function main() {
   const respAllOk = respScripts.every(l => l.includes('binary-body-mode=1') && l.includes('engine=jsc'));
   console.log(`  ${respAllOk ? '✅' : '❌'} 所有需 body 的响应脚本均带 binary-body-mode + engine=jsc`);
 
+  const mitmGooglevideoFlag = (await SurgeDatabase.get().getOptimizationFlag('youtube_googlevideo_mitm', '0')) === '1';
   const mitmLine = hubLines.find(l => l.startsWith('hostname =')) || '';
-  const noMitmGooglevideo = !mitmLine.includes('*.googlevideo.com');
-  const noGooglevideoUmp = !hubLines.some(l => l.startsWith('youtube.enhance.ump ='));
+  const hasMitmGooglevideo = mitmLine.includes('*.googlevideo.com');
+  const hasUmp = hubLines.some(l => l.startsWith('youtube.enhance.ump ='));
+  const googlevideoConsistent = mitmGooglevideoFlag ? (hasMitmGooglevideo && hasUmp) : (!hasMitmGooglevideo && !hasUmp);
   const noAutoHd = !hubLines.some(l => l.startsWith('youtube.enhance.auto-hd ='));
   const noBuiltinWebInHub = !hubLines.some(l => l.startsWith('localdns_builtin_yt_web ='));
   const responseLine = hubLines.find(l => l.startsWith('youtube.enhance.response')) || '';
+  const umpLine = hubLines.find(l => l.startsWith('youtube.enhance.ump')) || '';
   const responseFull = ['player', 'next', 'get_watch'].every(k => responseLine.includes(k));
-  const localJscPolyfill = /\/scripts\/yt\/response\.jsc\.[0-9a-f]{12}\.js/.test(responseLine);
+  const localJscPolyfill =
+    /\/scripts\/yt\/response\.jsc\.[0-9a-f]{12}\.js/.test(responseLine) &&
+    (!mitmGooglevideoFlag || /\/scripts\/yt\/ump\.jsc\.[0-9a-f]{12}\.js/.test(umpLine));
   const mitmYoutubei = mitmLine.includes('youtubei.googleapis.com');
   const mitmNoWebYoutube =
     !/\bwww\.youtube\.com\b/.test(mitmLine) &&
@@ -110,20 +116,20 @@ async function main() {
     builtinJsText.includes('function modeFor(') &&
     builtinJsText.includes('function webSignedIn(');
 
-  console.log(`  ${noGooglevideoUmp && noAutoHd ? '✅' : '❌'} ump/auto-hd 已移出（杜绝 Safari 媒体流证书钉扎断连）`);
+  console.log(`  ${googlevideoConsistent && noAutoHd ? '✅' : '❌'} googlevideo/ump 与开关一致 (flag=${mitmGooglevideoFlag ? '1' : '0'})，auto-hd 已移出防 403`);
   console.log(`  ${noBuiltinWebInHub ? '✅' : '❌'} Hub 不再注入 localdns_builtin_yt_web（网页端交给浏览器插件）`);
-  console.log(`  ${localJscPolyfill ? '✅' : '❌'} response 使用本地 JSC 兼容不可变脚本（含 TextEncoder/TextDecoder）`);
+  console.log(`  ${localJscPolyfill ? '✅' : '❌'} response/ump 使用本地 JSC 兼容不可变脚本（含 TextEncoder/TextDecoder）`);
   console.log(`  ${singleSourceOfTruth ? '✅' : '❌'} 规则与 JSC 包装来自单一真相 src/youtube-rules.ts`);
   console.log(`  ${responseFull ? '✅' : '❌'} response.js 覆盖 player/next/get_watch 全端点`);
-  console.log(`  ${noMitmGooglevideo && mitmYoutubei ? '✅' : '❌'} youtubei.googleapis.com 保留 MITM，*.googlevideo.com 移出 MITM`);
+  console.log(`  ${googlevideoConsistent && mitmYoutubei ? '✅' : '❌'} youtubei.googleapis.com 保留 MITM，googlevideo 按策略开关一致`);
   console.log(`  ${mitmNoWebYoutube ? '✅' : '❌'} 网页域名 www/m/s.youtube.com + imasdk 已从 Hub MITM 剔除`);
   console.log(`  ${surfaceSplit ? '✅' : '❌'} youtube-web.js 保留双面逻辑备用`);
 
   console.log('\n========== 4) 七层层：MITM 解密域名与网页端排除校验 ==========');
   console.log(`  ${mitmLine.includes('youtubei.googleapis.com') ? '✅' : '❌'} 包含 App 域: youtubei.googleapis.com`);
-  for (const h of ['*.googlevideo.com', 'www.youtube.com', 'm.youtube.com', 's.youtube.com', 'imasdk.googleapis.com']) {
-    const absent = !new RegExp(`(?:^|,\\s*)${h.replace(/\./g, '\\.').replace(/\*/g, '\\*')}(?:,|$)`).test(mitmLine);
-    console.log(`  ${absent ? '✅' : '❌'} 排除媒体/网页域: ${h}`);
+  for (const h of ['www.youtube.com', 'm.youtube.com', 's.youtube.com', 'imasdk.googleapis.com']) {
+    const absent = !new RegExp(`(?:^|,\\s*)${h.replace(/\./g, '\\.')}(?:,|$)`).test(mitmLine);
+    console.log(`  ${absent ? '✅' : '❌'} 排除网页域: ${h}`);
   }
 
   console.log('\n========== 5) 七层层：网页端广告/诱饵端点不再被 Hub 误拒 ==========');
@@ -170,13 +176,12 @@ async function main() {
     blockedOk >= 11 && // s.youtube.com 等播放生命线故意放行，不能要求 16/16
     coreOk === YT_CORE_DOMAINS.length &&
     respAllOk &&
-    noGooglevideoUmp &&
+    googlevideoConsistent &&
     noAutoHd &&
     noBuiltinWebInHub &&
     localJscPolyfill &&
     singleSourceOfTruth &&
     responseFull &&
-    noMitmGooglevideo &&
     mitmYoutubei &&
     mitmNoWebYoutube &&
     noWebReject &&
@@ -223,13 +228,13 @@ async function main() {
       coreOk,
       ytScripts: scriptLines.length,
       respAllOk,
-      noGooglevideoUmp,
+      googlevideoConsistent,
+      mitmGooglevideoFlag,
       noAutoHd,
       noBuiltinWebInHub,
       localJscPolyfill,
       surfaceSplit,
       responseFull,
-      noMitmGooglevideo,
       mitmYoutubei,
       mitmNoWebYoutube,
       noWebReject,

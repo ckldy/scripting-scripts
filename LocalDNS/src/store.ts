@@ -49,11 +49,14 @@ export class Store {
       ],
       foreign: [
         { tag: 'cloudflare_ip', protocol: 'https', addr: 'https://1.1.1.1/dns-query', enabled: true },
-        { tag: 'google_doh', protocol: 'https', addr: 'https://dns.google/dns-query', enabled: true },
+        { tag: 'google_doh', protocol: 'https', addr: 'https://8.8.4.4/dns-query', enabled: true },
+        { tag: 'cloudflare_ip2', protocol: 'https', addr: 'https://1.0.0.1/dns-query', enabled: true },
       ],
       foreign_ecs: [
         { tag: 'cloudflare_ecs', protocol: 'https', addr: 'https://cloudflare-dns.com/dns-query', enabled: true },
         { tag: 'quad9_doh', protocol: 'https', addr: 'https://dns.quad9.net/dns-query', enabled: true },
+        { tag: 'quad9_ip', protocol: 'https', addr: 'https://9.9.9.9/dns-query', enabled: true },
+        { tag: 'google_ip', protocol: 'https', addr: 'https://8.8.8.8/dns-query', enabled: true },
       ],
       proxy: [
         { tag: 'google_proxy', protocol: 'https', addr: 'https://dns.google/dns-query', enabled: false },
@@ -203,6 +206,46 @@ export class Store {
         tag: 'cloudflare_ip',
         protocol: 'https',
         addr: 'https://1.1.1.1/dns-query',
+        enabled: true,
+      });
+      upstreamsChanged = true;
+    }
+    if (!Array.isArray(this.upstreamConfig.foreign)) {
+      this.upstreamConfig.foreign = [];
+    }
+    if (!Array.isArray(this.upstreamConfig.foreign_ecs)) {
+      this.upstreamConfig.foreign_ecs = [];
+    }
+    // google_doh 改为 IP 型 8.8.4.4：避免 dns.google 被 Surge 模块/上游规则误拦导致节点永久死号
+    const googleDohNode = this.upstreamConfig.foreign.find(n => n.tag === 'google_doh');
+    if (googleDohNode && String(googleDohNode.addr || '').toLowerCase().includes('dns.google')) {
+      googleDohNode.addr = 'https://8.8.4.4/dns-query';
+      upstreamsChanged = true;
+    }
+    // IP 型境外备用上游：不依赖域名解析，规避 DNS 自举链路上的单点故障
+    if (!this.upstreamConfig.foreign.some(n => String(n?.addr || '').includes('1.0.0.1'))) {
+      this.upstreamConfig.foreign.push({
+        tag: 'cloudflare_ip2',
+        protocol: 'https',
+        addr: 'https://1.0.0.1/dns-query',
+        enabled: true,
+      });
+      upstreamsChanged = true;
+    }
+    if (!this.upstreamConfig.foreign_ecs.some(n => String(n?.addr || '').includes('9.9.9.9'))) {
+      this.upstreamConfig.foreign_ecs.push({
+        tag: 'quad9_ip',
+        protocol: 'https',
+        addr: 'https://9.9.9.9/dns-query',
+        enabled: true,
+      });
+      upstreamsChanged = true;
+    }
+    if (!this.upstreamConfig.foreign_ecs.some(n => String(n?.addr || '').includes('8.8.8.8'))) {
+      this.upstreamConfig.foreign_ecs.push({
+        tag: 'google_ip',
+        protocol: 'https',
+        addr: 'https://8.8.8.8/dns-query',
         enabled: true,
       });
       upstreamsChanged = true;

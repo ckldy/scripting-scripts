@@ -38,6 +38,8 @@ export const BOOTSTRAP_HOSTS: Record<string, { ipv4: string[]; ipv6?: string[] }
   'cloudflare-dns.com': { ipv4: ['1.1.1.1', '1.0.0.1'], ipv6: ['2606:4700:4700::1111', '2606:4700:4700::1001'] },
   'one.one.one.one': { ipv4: ['1.1.1.1', '1.0.0.1'], ipv6: ['2606:4700:4700::1111', '2606:4700:4700::1001'] },
   'dns.quad9.net': { ipv4: ['9.9.9.9', '149.112.112.112'], ipv6: ['2620:fe::fe', '2620:fe::9'] },
+  // Surge 代理节点测速地址：静态解析，避免境外 DoH 故障时节点测速被连带打挂
+  'cp.cloudflare.com': { ipv4: ['104.16.132.229', '104.16.133.229'], ipv6: ['2606:4700::6810:84e5', '2606:4700::6810:85e5'] },
   'localdns.local': { ipv4: ['127.0.0.1'], ipv6: ['::1'] },
   'localhost': { ipv4: ['127.0.0.1'], ipv6: ['::1'] },
 };
@@ -50,10 +52,10 @@ const PUBLIC_DOH_MAP: Record<string, string> = {
   '1.12.12.12': 'https://doh.pub/dns-query',
   '120.53.53.53': 'https://doh.pub/dns-query',
   '1.1.1.1': 'https://1.1.1.1/dns-query',
-  '1.0.0.1': 'https://1.1.1.1/dns-query',
-  '8.8.8.8': 'https://dns.google/dns-query',
-  '8.8.4.4': 'https://dns.google/dns-query',
-  '9.9.9.9': 'https://dns.quad9.net/dns-query',
+  '1.0.0.1': 'https://1.0.0.1/dns-query',
+  '8.8.8.8': 'https://8.8.8.8/dns-query',
+  '8.8.4.4': 'https://8.8.4.4/dns-query',
+  '9.9.9.9': 'https://9.9.9.9/dns-query',
 };
 
 export function cleanDomain(raw: string): string {
@@ -133,7 +135,7 @@ export class DnsResolver {
       }
     }
 
-    const RESOLVE_HARD_TIMEOUT_MS = 9500;
+    const RESOLVE_HARD_TIMEOUT_MS = 12000;
     const runWithTimeout = async (): Promise<Uint8Array> => {
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
@@ -482,9 +484,9 @@ export class DnsResolver {
     if (switches.switch13 === 'A' && !noCache) {
       const isNegative = respPacket.rcode !== 0 || respPacket.answers.length === 0;
       const fbCfg = Store.get().getFallbackConfig();
-      const domesticFallback = fallbackVia === 'domestic';
-      const cap = domesticFallback ? fbCfg.domesticTtlCap : 0;
-      const ttlOverride = domesticFallback
+      const lowTrustFallback = fallbackVia === 'domestic' || fallbackVia === 'emergency_tcp';
+      const cap = lowTrustFallback ? fbCfg.domesticTtlCap : 0;
+      const ttlOverride = lowTrustFallback
         ? (cap > 0 ? cap : undefined)
         : (isNegative ? cacheCfg.negativeTtl : undefined);
       // 缓存来源：只记录写入时真正知道的字段，未知道的留给界面显示「未记录」
@@ -492,9 +494,9 @@ export class DnsResolver {
       if (diversion.domainSet) origin.domain_set = diversion.domainSet;
       if (winnerTag) origin.upstream_attempt = winnerTag;
       if (fallbackVia) origin.learning = 'fallback:' + fallbackVia;
-      // 降级到国内的结果不写境外组池，避免污染结果长期挤占；main 池按上限短存
-      if (!domesticFallback) cacheManager.set(groupPoolTag, domain, qtype, respPacket, finalBytes, ttlOverride, origin);
-      if (!domesticFallback || cap > 0) cacheManager.set('cache_main', domain, qtype, respPacket, finalBytes, ttlOverride, origin);
+      // 降级到国内 DNS / 应急明文 DNS 的结果不写境外组池，避免污染结果长期挤占；main 池按上限短存
+      if (!lowTrustFallback) cacheManager.set(groupPoolTag, domain, qtype, respPacket, finalBytes, ttlOverride, origin);
+      if (!lowTrustFallback || cap > 0) cacheManager.set('cache_main', domain, qtype, respPacket, finalBytes, ttlOverride, origin);
     }
 
     // 11. Audit
@@ -638,18 +640,63 @@ export class DnsResolver {
       chain.push('domestic');
     }
 
+    // 回落总预算：主组最长 4s，这里控制在 7s 内（预留 2s 给最后的应急直连 TCP），整体不超 12s 硬超时
+    const fallbackStarted = Date.now();
+    const fallbackTotalBudgetMs = 7000;
+    const emergencyReserveMs = 2000;
     for (const group of chain) {
       if (group === fromGroup) continue;
       const nodes = enabledNodes(group);
       if (nodes.length === 0) continue;
+      const remaining = fallbackTotalBudgetMs - emergencyReserveMs - (Date.now() - fallbackStarted);
+      if (remaining < 500) break;
+      const stepBudget = Math.min(this.groupTimeout(group), remaining);
       try {
-        const r = await this.queryUpstreamNodes(nodes, group, query, queryBytes, 2500);
+        const r = await this.queryUpstreamNodes(nodes, group, query, queryBytes, stepBudget);
         return { ...r, via: group };
       } catch {
         continue;
       }
     }
+
+    // 最后一级：直连 TCP DNS（Surge 规则 DEST-PORT,53,DIRECT），不依赖代理节点与 DoH 域名
+    if (fromGroup !== 'domestic') {
+      const emergency = await this.queryEmergencyTcp(queryBytes);
+      if (emergency) {
+        return {
+          packet: emergency.packet,
+          winnerTag: emergency.tag,
+          latency: emergency.latency,
+          actualGroup: fromGroup,
+          via: 'emergency_tcp',
+        };
+      }
+    }
     return null;
+  }
+
+  /** 应急直连 TCP DNS：所有境外 DoH 与代理路径都失败时的最后兜底（结果低信任、限短 TTL） */
+  private async queryEmergencyTcp(
+    queryBytes: Uint8Array
+  ): Promise<{ packet: DnsPacket; tag: string; latency: number } | null> {
+    const targets = [
+      { host: '1.1.1.1', tag: 'emergency_tcp_cloudflare' },
+      { host: '9.9.9.9', tag: 'emergency_tcp_quad9' },
+    ];
+    const start = Date.now();
+    const attempts = targets.map(async (t) => {
+      const rawBytes = await queryTcpDns(t.host, 53, queryBytes, 2000);
+      const packet = parseDnsPacket(rawBytes);
+      if (packet.rcode !== 0 && packet.rcode !== 3) {
+        throw new Error(`emergency tcp rcode ${packet.rcodeName}`);
+      }
+      return { packet, tag: t.tag, latency: Date.now() - start };
+    });
+    try {
+      return await Promise.any(attempts);
+    } catch {
+      return null;
+    }
   }
 
   private resolveProtocol(node: UpstreamNode): 'tls' | 'tcp' | 'doh' {

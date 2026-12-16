@@ -1,10 +1,23 @@
 # LocalDNS for Scripting App
 
-> **当前版本**：`v1.15.34 (Build 20261128)`  
+> **当前版本**：`v1.15.39 (Build 20261217)`  
 > **移植作者**：`vcncv`  
 > **上游开源**：[yyhoworks/LocalDNS](https://github.com/yyhoworks/LocalDNS)（对齐 UI `2026.11.21.1` / 内核 `FJMOS`）
 
 将 [yyhoworks/LocalDNS](https://github.com/yyhoworks/LocalDNS)（Rust DNS 核心 + 双皮肤 Web 控制台）完整转换为适配 **iOS Scripting App** 的本地高性能 DNS 服务与安全管理系统。
+
+### v1.15.39 修复境外解析双点失效与代理节点全灭死锁
+- **根因实测**：
+  1. Surge 生效配置中 `DOMAIN,dns.google,REJECT,pre-matching,extended-matching` 由「哔哩哔哩增强」模块进入 Unified Hub，`google_doh`（https://dns.google/dns-query）永久报「错误的URL」，foreign 组实际只剩 `cloudflare_ip` 单点；
+  2. 境外 DoH 请求全部经代理节点（FINAL,PROXY），而 Surge 节点测速 URL `cp.cloudflare.com` 又依赖境外组解析——境外 DNS 一挂，节点测速全灭，境外 DoH 走代理也失败，形成死锁；
+  3. 回落链 `foreign_ecs` 单步仅 2500ms，且所有境外 DoH 都依赖代理，无独立应急通道。
+- **修复**：
+  - Unified Hub 编译/模块清洗时保护解析器自身上游域名，过滤拦截它们的 REJECT 规则；Hub 规则顶部补 `DEST-PORT,53,DIRECT` / `DEST-PORT,853,DIRECT`；
+  - `google_doh` 改为 IP 型 `https://8.8.4.4/dns-query`，即使 Surge 旧模块未更新也不会再被 `dns.google` REJECT 拦截；
+  - `cp.cloudflare.com` 加入静态引导解析（104.16.132.229 / 104.16.133.229），节点测速不再依赖境外上游；
+  - 境外回落单步超时提至 4s 并限制总预算，新增直连 TCP DNS（1.1.1.1 / 9.9.9.9:53）最后一级应急回落（不写组缓存、主缓存限短 TTL）；
+  - `PUBLIC_DOH_MAP` 改为 IP 型 DoH URL，默认与迁移配置补充 `1.0.0.1` / `8.8.8.8` / `9.9.9.9` 备用上游。
+- **验证**：`tools/test-fallback.ts` 覆盖 Hub 过滤、静态引导与境外全挂应急回落。
 
 ### v1.15.34 解决视频媒体流报 403 Forbidden 终局问题
 - **实测抓包破案（Surge Request 54149 & 54150 铁证）**：
