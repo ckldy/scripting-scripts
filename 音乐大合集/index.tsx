@@ -394,22 +394,293 @@ async function nativeMediaInfo(params: any): Promise<string> {
   } catch (eHead) {
     out = null
   }
-  if (!out || out.status >= 400 || !out.length) {
+
+  // HEAD 已明确报错 / 非音频类型 / 过短试听片 → 无需再发 Range 请求
+  const headMime = String(out?.mime || "").toLowerCase()
+  const headClearlyDead =
+    out && (
+      out.status >= 400 ||
+      /json|html|xml|javascript|text\//i.test(headMime) ||
+      (out.length > 0 && out.length < 220000)
+    )
+
+  // 若 HEAD 不可用/缺长度/缺真实格式，只发一次 Range: bytes=0-4095 同时补全元信息与容器魔数
+  const sniffAudioFormat = async (): Promise<string> => {
     try {
-      const r2 = await fetch(url, { method: "GET", headers: Object.assign({ Range: "bytes=0-0" }, hdrs), timeout })
-      const s2 = snap(r2)
+      const r: any = await fetch(url, {
+        method: "GET",
+        headers: Object.assign({ Range: "bytes=0-4095" }, hdrs),
+        timeout,
+      })
+      const s2 = snap(r)
       if (!out || out.status >= 400) out = s2
       else {
         out.length = out.length || s2.length
         out.mime = out.mime || s2.mime
         out.acceptRanges = out.acceptRanges || s2.acceptRanges
       }
-    } catch (eGet) {}
+      const status = Number(r?.status) || 0
+      if (status >= 400 || status === 0) return ""
+      let head: Uint8Array | null = null
+      try {
+        const stream = r?.dataStream
+        if (stream && typeof stream.getReader === "function") {
+          const reader = stream.getReader()
+          const first = await reader.read()
+          try { await reader.cancel() } catch (eC) {}
+          const val: any = first?.value
+          if (val instanceof Uint8Array) head = val
+          else if (val && typeof val.toUint8Array === "function") head = val.toUint8Array()
+        }
+      } catch (eS) {}
+      if (!head) {
+        // 只有在服务端明确没忽略 Range（或体积很小）时才整体读取，避免把整首歌拉进内存
+        const expected = Number(r?.expectedContentLength) || 0
+        if (status === 206 || (expected > 0 && expected <= 65536)) {
+          try {
+            const buf = await r.arrayBuffer()
+            head = buf ? new Uint8Array(buf as ArrayBuffer) : null
+          } catch (eB) {}
+        }
+      }
+      if (!head || head.length < 4) return ""
+      return detectAudioMagic(head)
+    } catch (e) {
+      return ""
+    }
+  }
+
+  const fmt = headClearlyDead ? "" : await sniffAudioFormat()
+  if (!out) out = { ok: false, status: 0 }
+  if (Number(out.status) >= 400 || Number(out.status) === 0) out.ok = false
+  out.rawMime = String(out.mime || "")
+  if (fmt) {
+    out.detected = fmt
+    out.playable = fmt !== "ogg"
+    out.mime = mimeForFormat(fmt, out.rawMime)
+  } else if (out.rawMime) {
+    // 嗅探不到则结合 URL 判断：QQ 的 .flac 会谎报 audio/x-ogg，不能仅凭 MIME 把真 .flac 拒掉
+    const isFlacUrl = /\.flac(\?|#|$)|\/F000/i.test(url)
+    out.playable = isFlacUrl
+      ? !/json|html|xml|javascript|text\//i.test(out.rawMime)
+      : !/ogg|opus|webm|video\/|json|html|xml|javascript|text\//i.test(out.rawMime)
   }
   return JSON.stringify(out || { ok: false })
 }
 
+/** 识别音频容器魔数（仅需前 12+ 字节） */
+function detectAudioMagic(b: Uint8Array): string {
+  if (!b || b.length < 4) return ""
+  const at = (off: number, n: number): string => {
+    let s = ""
+    for (let i = off; i < off + n && i < b.length; i++) s += String.fromCharCode(b[i])
+    return s
+  }
+  if (at(0, 4) === "fLaC") return "flac"
+  if (at(0, 4) === "OggS") return "ogg"
+  if (at(0, 4) === "RIFF") return "wav"
+  if (b.length > 12 && at(4, 4) === "ftyp") return "m4a"
+  if (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) return "mp3" // ID3
+  if (b[0] === 0xff && (b[1] & 0xe0) === 0xe0) return "mp3" // MPEG 帧同步
+  return ""
+}
+
+function detectFileAudioFormat(filePath: string): string {
+  try {
+    const f = FileEntity.openForReading(filePath)
+    try {
+      f.seek(0)
+      const d = f.read(64)
+      const u8 = d?.toUint8Array()
+      return u8 ? detectAudioMagic(u8) : ""
+    } finally {
+      try { f.close() } catch (eC) {}
+    }
+  } catch (e) {
+    return ""
+  }
+}
+
+/** 解码请求查询参数（Scripting 的 req.queryParams 为未解码原始串） */
+function parseQueryParams(req: HttpRequest): Record<string, string> {
+  const out: Record<string, string> = {}
+  const dec = (s: string): string => {
+    try { return decodeURIComponent(s.replace(/\+/g, " ")) } catch (e) { return s }
+  }
+  const rawTarget = String(req.target || "")
+  const qIdx = rawTarget.indexOf("?")
+  if (qIdx >= 0) {
+    for (const pair of rawTarget.slice(qIdx + 1).split("&")) {
+      if (!pair) continue
+      const eq = pair.indexOf("=")
+      const k = dec(eq >= 0 ? pair.slice(0, eq) : pair)
+      const v = dec(eq >= 0 ? pair.slice(eq + 1) : "")
+      if (k) out[k] = v
+    }
+  }
+  if (!Object.keys(out).length) {
+    try {
+      ;(req.queryParams || []).forEach((it: any) => {
+        const k = dec(String(it.key || ""))
+        const v = dec(String(it.value ?? ""))
+        if (k) out[k] = v
+      })
+    } catch (eQp) {}
+  }
+  return out
+}
+
+function getHeaderCI(headers: Record<string, string> | undefined, name: string): string {
+  if (!headers) return ""
+  const target = name.toLowerCase()
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === target) return String(headers[k] ?? "")
+  }
+  return ""
+}
+
+/** 音频中转：缓存键（FNV-1a + 长度） */
+function relayCacheKey(raw: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return "s_" + h.toString(16) + "_" + raw.length.toString(16)
+}
+
+/** 嗅探到的真实格式 → 浏览器能正确解码的 MIME */
+function mimeForFormat(fmt: string, fallback: string): string {
+  const f = String(fmt || "").toLowerCase()
+  if (f === "flac") return "audio/flac"
+  if (f === "mp3") return "audio/mpeg"
+  if (f === "m4a" || f === "mp4") return "audio/mp4"
+  if (f === "wav") return "audio/wav"
+  if (f === "aac") return "audio/aac"
+  return fallback || "application/octet-stream"
+}
+
+/** 把远端音频流式原子写到本地文件（.part 完成后再 rename，避免并发请求读到半截文件） */
+async function relayDownloadTo(url: string, headers: Record<string, string>, target: string): Promise<void> {
+  const partPath = target + ".part." + Date.now() + "_" + Math.floor(Math.random() * 1000)
+  const r: any = await fetch(url, { method: "GET", headers, timeout: 90 })
+  const status = Number(r?.status) || 0
+  if (!r || status === 0 || status >= 400) throw new Error("上游返回 " + status)
+  const f = FileEntity.openNewForWriting(partPath)
+  try {
+    const stream = r?.dataStream
+    if (stream && typeof stream.getReader === "function") {
+      const reader = stream.getReader()
+      while (true) {
+        const step = await reader.read()
+        if (step?.done) break
+        const v: any = step?.value
+        let data: Data | null = null
+        if (v instanceof Data) data = v
+        else if (v && typeof v.toUint8Array === "function") data = Data.fromUint8Array(v.toUint8Array())
+        else if (v instanceof Uint8Array) data = Data.fromUint8Array(v)
+        if (data && data.size > 0) f.write(data)
+      }
+    } else {
+      const whole: Data = await r.data()
+      if (whole && whole.size > 0) f.write(whole)
+    }
+  } catch (eWrite) {
+    try { f.close() } catch (eC) {}
+    try { if (FileManager.existsSync(partPath)) FileManager.removeSync(partPath) } catch (eRm) {}
+    throw eWrite
+  }
+  try { f.close() } catch (eC) {}
+  if (!FileManager.existsSync(partPath) || FileManager.statSync(partPath).size < 1000) {
+    try { if (FileManager.existsSync(partPath)) FileManager.removeSync(partPath) } catch (eRm) {}
+    throw new Error("上游返回空音频")
+  }
+  try { if (FileManager.existsSync(target)) FileManager.removeSync(target) } catch (eRm2) {}
+  FileManager.renameSync(partPath, target)
+}
+
+const MAX_RELAY_RANGE_CHUNK = 2 * 1024 * 1024 // 每次 206 最多读取 2MB，防止整首 FLAC 拉爆内存
+
+/** 服务已缓存的中转文件，支持 HEAD 与分块 Range（<audio> 拖动与逐段缓冲必需） */
+async function serveRelayFile(filePath: string, req: HttpRequest, contentType: string): Promise<HttpResponse> {
+  const total = FileManager.statSync(filePath).size
+  const hdr: Record<string, string> = {
+    "content-type": contentType,
+    "accept-ranges": "bytes",
+    "cache-control": "no-store",
+  }
+  if (String(req.method || "").toUpperCase() === "HEAD") {
+    hdr["content-length"] = String(total)
+    return HttpResponse.raw(200, "OK", { headers: hdr })
+  }
+  const rangeRaw = getHeaderCI(req.headers, "range")
+  const m = rangeRaw.match(/bytes=(\d*)-(\d*)/i)
+  if (m) {
+    let start = m[1] === "" ? Math.max(0, total - (Number(m[2]) || 0)) : Number(m[1])
+    let end = (m[1] === "" || m[2] === "") ? total - 1 : Number(m[2])
+    if (!isFinite(start) || start < 0) start = 0
+    if (start >= total) {
+      return HttpResponse.raw(416, "Range Not Satisfiable", {
+        headers: { "content-range": "bytes */" + total },
+      })
+    }
+    if (!isFinite(end) || end >= total) end = total - 1
+    if (end < start) end = start
+    if (end - start + 1 > MAX_RELAY_RANGE_CHUNK) {
+      end = start + MAX_RELAY_RANGE_CHUNK - 1
+    }
+    const len = end - start + 1
+    let data: Data | null = null
+    const f = FileEntity.openForReading(filePath)
+    try {
+      f.seek(start)
+      data = f.read(len)
+    } finally {
+      try { f.close() } catch (eC) {}
+    }
+    if (!data) return HttpResponse.internalServerError()
+    hdr["content-range"] = "bytes " + start + "-" + end + "/" + total
+    hdr["content-length"] = String(data.size || len)
+    return HttpResponse.raw(206, "Partial Content", { headers: hdr, body: data })
+  }
+  hdr["content-length"] = String(total)
+  const f = FileEntity.openForReading(filePath)
+  f.seek(0)
+  return HttpResponse.raw(200, "OK", { headers: hdr, body: f })
+}
+
 async function main() {
+  // 0) 音频中转缓存目录（临时目录，启动时清空，并发下载去重 + 数量上限）
+  const RELAY_CACHE_DIR = Path.join(FileManager.temporaryDirectory, "aq_stream_cache")
+  const relayInflight = new Map<string, Promise<void>>()
+  try {
+    if (FileManager.existsSync(RELAY_CACHE_DIR)) {
+      const olds = FileManager.readDirectorySync(RELAY_CACHE_DIR)
+      for (const f of olds) {
+        const p = f.startsWith("/") ? f : Path.join(RELAY_CACHE_DIR, f)
+        try { FileManager.removeSync(p) } catch (eRm) {}
+      }
+    } else {
+      FileManager.createDirectorySync(RELAY_CACHE_DIR, true)
+    }
+  } catch (eCacheDir) {}
+  function pruneRelayCache(): void {
+    try {
+      const names = FileManager.readDirectorySync(RELAY_CACHE_DIR)
+      if (names.length <= 10) return
+      const entries = names.map((nm) => {
+        const p = nm.startsWith("/") ? nm : Path.join(RELAY_CACHE_DIR, nm)
+        let mtime = 0
+        try { mtime = Number(FileManager.statSync(p).modificationDate || 0) } catch (e) {}
+        return { p, mtime }
+      }).sort((a, b) => a.mtime - b.mtime)
+      while (entries.length > 8) {
+        const drop = entries.shift()
+        if (drop) { try { FileManager.removeSync(drop.p) } catch (eRm) {} }
+      }
+    } catch (ePr) {}
+  }
+
   // 1) 本地静态服务器托管 web/ 目录
   const webDir = Path.join(Script.directory, "web")
   function newServer(): HttpServer {
@@ -442,6 +713,52 @@ async function main() {
       return jsonResponse(JSON.stringify({ ok }))
     })
     s.registerFilesFromDirectory("/downloads/:file", DOWNLOADS_DIR)
+    // 音频中转（最后手段）：部分 CDN 把真 FLAC 谎报成 audio/x-ogg，iOS <audio> 直接拒播；
+    // 又有些 CDN 强制校验 Referer。这里把真字节拉回本地后用正确的 Content-Type + Range 回放。
+    s.registerAsyncHandler("/stream/relay", async (req) => {
+      const qp = parseQueryParams(req)
+      const target = String(qp["u"] || "").trim()
+      if (!/^https?:\/\//i.test(target)) return HttpResponse.badRequest()
+      const fmt = String(qp["f"] || "").trim()
+      const ref = String(qp["r"] || "").trim()
+      const cachePath = Path.join(RELAY_CACHE_DIR, relayCacheKey(target) + (fmt ? "." + fmt : ""))
+      try {
+        const missing = !FileManager.existsSync(cachePath) || FileManager.statSync(cachePath).size < 1000
+        if (missing) {
+          let job = relayInflight.get(cachePath)
+          if (!job) {
+            pruneRelayCache()
+            const isBili = /bilivideo|bilibili|hdslb|akamaized/i.test(target + " " + ref)
+            const up: Record<string, string> = {
+              "User-Agent": isBili
+                ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+                : "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+              "Accept": "*/*",
+            }
+            if (ref) up["Referer"] = ref
+            job = relayDownloadTo(target, up, cachePath).finally(() => {
+              relayInflight.delete(cachePath)
+            })
+            relayInflight.set(cachePath, job)
+          }
+          await job
+        }
+        if (!FileManager.existsSync(cachePath)) return HttpResponse.internalServerError()
+        const realFmt = detectFileAudioFormat(cachePath) || fmt
+        if (realFmt === "ogg") {
+          try { FileManager.removeSync(cachePath) } catch (eRmOgg) {}
+          return HttpResponse.raw(415, "Unsupported Media Type", {
+            headers: { "content-type": "text/plain; charset=utf-8" },
+            body: Data.fromRawString("Ogg Vorbis unsupported in WKWebView")!,
+          })
+        }
+        return await serveRelayFile(cachePath, req, mimeForFormat(realFmt, "audio/mpeg"))
+      } catch (eRelay) {
+        console.warn("[relay] " + eRelay)
+        try { if (FileManager.existsSync(cachePath)) FileManager.removeSync(cachePath) } catch (eR) {}
+        return HttpResponse.internalServerError()
+      }
+    })
     s.registerFilesFromDirectory("/:file", webDir, { defaults: ["index.html"] })
     return s
   }
@@ -461,7 +778,13 @@ async function main() {
   const base = `http://127.0.0.1:${server.port}/`
 
   // 2) WebView 以 http 源加载
-  const webView = new WebViewController()
+  // allowsInlineMediaPlayback + 无手势播放：解析链接是异步的（1~8s），等到音频地址就绪时
+  // iOS 的用户手势上下文已过期，默认策略会直接抛 NotAllowedError 静默不出声。
+  const webView = new WebViewController({
+    allowsInlineMediaPlayback: true,
+    mediaTypesRequiringUserActionForPlayback: "none",
+    allowsAirPlayForMediaPlayback: true,
+  })
 
   // 原生搜索桥：网页调用 window.webkit.messageHandlers.nativeSearchQQ.postMessage({kw, page})
   await webView.addScriptMessageHandler("nativeSearchQQ", async (params: any) => {
@@ -585,6 +908,199 @@ async function main() {
     ensurePlaybackAudioSession().catch(() => {})
   })
 
+  // 在 loadURL 前用 documentStart 注入全部原生桥，消除页面首屏脚本与桥注入的竞态窗口
+  const bridgeScript = `
+    (function () {
+      if (!window.__aqHttpPush) {
+        window.__aqHttpCbs = window.__aqHttpCbs || {};
+        window.__aqHttpPush = function (url, opts) {
+          opts = opts || {};
+          return new Promise(function (resolve) {
+            var seq = (window.__aqHttpSeq = (window.__aqHttpSeq || 0) + 1);
+            var id = "aqh_" + Date.now() + "_" + seq;
+            var ms = ((Number(opts.timeout) || 15) + 3) * 1000;
+            var timer = setTimeout(function () {
+              delete window.__aqHttpCbs[id];
+              resolve("");
+            }, ms);
+            window.__aqHttpCbs[id] = function (t) {
+              clearTimeout(timer);
+              delete window.__aqHttpCbs[id];
+              resolve(String(t || ""));
+            };
+            try {
+              window.webkit.messageHandlers.aqHttp.postMessage({
+                __id: id, url: url, method: opts.method || "GET",
+                headers: opts.headers || {}, body: opts.body || "",
+                timeout: opts.timeout || 15,
+              });
+            } catch (e) {
+              clearTimeout(timer);
+              delete window.__aqHttpCbs[id];
+              resolve("");
+            }
+          });
+        };
+      }
+      if (!window.__nativeSearchQQ) {
+        // 原生 QQ 搜索桥：client_search_cp 优先 + POST musicu.fcg 兜底
+        window.__nativeSearchQQ = function (kw, page) {
+          var p = page || 1;
+          function mapList(list) {
+            return (list || []).map(function (s) {
+              var singer = (s.singer || []).map(function (a) { return a.name; }).filter(Boolean).join(" / ");
+              var amid = (s.album && (s.album.mid || s.album.pmid)) || s.albummid || "";
+              var mid = s.mid || s.songmid || "";
+              return {
+                name: s.name || s.title || s.songname || "", artist: singer || "未知",
+                songmid: mid, id: mid, albummid: amid,
+                album: (s.album && (s.album.title || s.album.name)) || s.albumname || "",
+                cover: amid ? "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + amid + ".jpg" : "",
+                interval: s.interval || 0, source: "qq",
+              };
+            }).filter(function (s) { return s.songmid && s.name; });
+          }
+          var cpUrl = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=" + p + "&n=30&w=" + encodeURIComponent(kw) + "&format=json&cr=1&new_json=1";
+          return window.__aqHttpPush(cpUrl, { headers: { Referer: "https://y.qq.com/", Accept: "application/json" }, timeout: 10 }).then(function (txt0) {
+            try {
+              var j0 = JSON.parse(txt0);
+              var l0 = mapList(j0 && j0.data && j0.data.song && j0.data.song.list);
+              if (l0.length) return l0;
+            } catch (e0) {}
+            var payload = {
+              comm: { ct: 19, cv: 1859, uin: 0, format: "json", platform: "yqq.json", needNewCode: 0 },
+              req_1: {
+                method: "DoSearchForQQMusicDesktop",
+                module: "music.search.SearchCgiService",
+                param: { query: kw, num_per_page: 30, page_num: p, search_type: 0 },
+              },
+            };
+            return window.__aqHttpPush(
+              "https://u.y.qq.com/cgi-bin/musicu.fcg",
+              { method: "POST", headers: { Referer: "https://y.qq.com/", "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(payload), timeout: 12 },
+            ).then(function (txt) {
+              try {
+                var j = JSON.parse(txt);
+                return mapList(j && j.req_1 && j.req_1.data && j.req_1.data.body && j.req_1.data.body.song && j.req_1.data.body.song.list);
+              } catch (e) { return []; }
+            });
+          });
+        };
+      }
+      if (!window.__closeWindow) {
+        window.__closeWindow = function () {
+          try { window.webkit.messageHandlers.closeWindow.postMessage({}); } catch (e) {}
+        };
+      }
+      if (!window.__aqMediaInfo) {
+        window.__aqMediaCbs = window.__aqMediaCbs || {};
+        window.__aqMediaInfo = function (url, headers) {
+          return new Promise(function (resolve) {
+            var seq = (window.__aqMediaSeq = (window.__aqMediaSeq || 0) + 1);
+            var id = "aqm_" + Date.now() + "_" + seq;
+            var timer = setTimeout(function () {
+              delete window.__aqMediaCbs[id];
+              resolve(null);
+            }, 22000);
+            window.__aqMediaCbs[id] = function (t) {
+              clearTimeout(timer);
+              delete window.__aqMediaCbs[id];
+              try { resolve(JSON.parse(String(t || "null"))); } catch (e) { resolve(null); }
+            };
+            try {
+              window.webkit.messageHandlers.aqMediaInfo.postMessage({
+                __id: id, url: url, headers: headers || {}, timeout: 15,
+              });
+            } catch (e) {
+              clearTimeout(timer);
+              delete window.__aqMediaCbs[id];
+              resolve(null);
+            }
+          });
+        };
+      }
+      window.__aqDownloadCbs = window.__aqDownloadCbs || {};
+      window.__aqDlProgressCbs = window.__aqDlProgressCbs || {};
+      if (!window.__aqDlProgress) {
+        window.__aqDlProgress = function (id, data) {
+          if (window.__aqDlProgressCbs && window.__aqDlProgressCbs[id]) {
+            try { window.__aqDlProgressCbs[id](data); } catch (e) {}
+          }
+        };
+      }
+      if (!window.__aqCancelDownload) {
+        window.__aqCancelDownload = function (id) {
+          try { window.webkit.messageHandlers.aqCancelDownload.postMessage({ __id: id }); } catch (e) {}
+        };
+      }
+      if (!window.__aqDownloadFile) {
+        window.__aqDownloadFile = function (url, filename, headers, customId) {
+          return new Promise(function (resolve) {
+            var seq = (window.__aqDlSeq = (window.__aqDlSeq || 0) + 1);
+            var id = customId || ("aqdl_" + Date.now() + "_" + seq);
+            var timer = setTimeout(function () {
+              delete window.__aqDownloadCbs[id];
+              delete window.__aqDlProgressCbs[id];
+              resolve({ ok: false, error: "下载超时" });
+            }, 85000);
+            window.__aqDownloadCbs[id] = function (res) {
+              clearTimeout(timer);
+              delete window.__aqDownloadCbs[id];
+              delete window.__aqDlProgressCbs[id];
+              resolve(res || { ok: false, error: "未返回结果" });
+            };
+            try {
+              window.webkit.messageHandlers.aqDownload.postMessage({
+                __id: id, url: url, filename: filename, headers: headers || {},
+              });
+            } catch (e) {
+              clearTimeout(timer);
+              delete window.__aqDownloadCbs[id];
+              delete window.__aqDlProgressCbs[id];
+              resolve({ ok: false, error: String(e) });
+            }
+          });
+        };
+      }
+      window.__aqDeleteCbs = window.__aqDeleteCbs || {};
+      if (!window.__aqDeleteFile) {
+        window.__aqDeleteFile = function (filename) {
+          return new Promise(function (resolve) {
+            var seq = (window.__aqDelSeq = (window.__aqDelSeq || 0) + 1);
+            var id = "aqdel_" + Date.now() + "_" + seq;
+            window.__aqDeleteCbs[id] = function (res) {
+              delete window.__aqDeleteCbs[id];
+              resolve(res || { ok: false });
+            };
+            try {
+              window.webkit.messageHandlers.aqDeleteDownload.postMessage({
+                __id: id, filename: filename,
+              });
+            } catch (e) {
+              delete window.__aqDeleteCbs[id];
+              resolve({ ok: false });
+            }
+          });
+        };
+      }
+      if (!window.__aqSyncDownloadsRecord) {
+        window.__aqSyncDownloadsRecord = function (list) {
+          try { window.webkit.messageHandlers.aqSaveDownloadsRecord.postMessage({ list: list || [] }); } catch (e) {}
+        };
+      }
+      if (!window.__aqMinimize) {
+        window.__aqMinimize = function () {
+          try { window.webkit.messageHandlers.minimizeWindow.postMessage({}); } catch (e) {}
+        };
+      }
+    })();
+  `
+  await webView.addUserScript({
+    source: bridgeScript,
+    injectionTime: "documentStart",
+    forMainFrameOnly: true,
+  })
+
   const ok = await webView.loadURL(base)
   if (!ok) {
     console.error("加载本地页面失败: " + base)
@@ -593,195 +1109,6 @@ async function main() {
     Script.exit()
     return
   }
-
-  // 注入推送模式桥接函数：__aqHttpPush 返回 Promise，原生完成后推回结果
-  await webView.evaluateJavaScript(`
-    (function () {
-      if (window.__aqHttpPush) return;
-      window.__aqHttpCbs = window.__aqHttpCbs || {};
-      window.__aqHttpPush = function (url, opts) {
-        opts = opts || {};
-        return new Promise(function (resolve) {
-          var seq = (window.__aqHttpSeq = (window.__aqHttpSeq || 0) + 1);
-          var id = "aqh_" + Date.now() + "_" + seq;
-          var ms = ((Number(opts.timeout) || 15) + 3) * 1000;
-          var timer = setTimeout(function () {
-            delete window.__aqHttpCbs[id];
-            resolve("");
-          }, ms);
-          window.__aqHttpCbs[id] = function (t) {
-            clearTimeout(timer);
-            delete window.__aqHttpCbs[id];
-            resolve(String(t || ""));
-          };
-          try {
-            window.webkit.messageHandlers.aqHttp.postMessage({
-              __id: id, url: url, method: opts.method || "GET",
-              headers: opts.headers || {}, body: opts.body || "",
-              timeout: opts.timeout || 15,
-            });
-          } catch (e) {
-            clearTimeout(timer);
-            delete window.__aqHttpCbs[id];
-            resolve("");
-          }
-        });
-      };
-      // 原生 QQ 搜索桥：client_search_cp 优先 + POST musicu.fcg 兜底
-      window.__nativeSearchQQ = function (kw, page) {
-        var p = page || 1;
-        function mapList(list) {
-          return (list || []).map(function (s) {
-            var singer = (s.singer || []).map(function (a) { return a.name; }).filter(Boolean).join(" / ");
-            var amid = (s.album && (s.album.mid || s.album.pmid)) || s.albummid || "";
-            var mid = s.mid || s.songmid || "";
-            return {
-              name: s.name || s.title || s.songname || "", artist: singer || "未知",
-              songmid: mid, id: mid, albummid: amid,
-              album: (s.album && (s.album.title || s.album.name)) || s.albumname || "",
-              cover: amid ? "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + amid + ".jpg" : "",
-              interval: s.interval || 0, source: "qq",
-            };
-          }).filter(function (s) { return s.songmid && s.name; });
-        }
-        var cpUrl = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=" + p + "&n=30&w=" + encodeURIComponent(kw) + "&format=json&cr=1&new_json=1";
-        return window.__aqHttpPush(cpUrl, { headers: { Referer: "https://y.qq.com/", Accept: "application/json" }, timeout: 10 }).then(function (txt0) {
-          try {
-            var j0 = JSON.parse(txt0);
-            var l0 = mapList(j0 && j0.data && j0.data.song && j0.data.song.list);
-            if (l0.length) return l0;
-          } catch (e0) {}
-          var payload = {
-            comm: { ct: 19, cv: 1859, uin: 0, format: "json", platform: "yqq.json", needNewCode: 0 },
-            req_1: {
-              method: "DoSearchForQQMusicDesktop",
-              module: "music.search.SearchCgiService",
-              param: { query: kw, num_per_page: 30, page_num: p, search_type: 0 },
-            },
-          };
-          return window.__aqHttpPush(
-            "https://u.y.qq.com/cgi-bin/musicu.fcg",
-            { method: "POST", headers: { Referer: "https://y.qq.com/", "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(payload), timeout: 12 },
-          ).then(function (txt) {
-            try {
-              var j = JSON.parse(txt);
-              return mapList(j && j.req_1 && j.req_1.data && j.req_1.data.body && j.req_1.data.body.song && j.req_1.data.body.song.list);
-            } catch (e) { return []; }
-          });
-        });
-      };
-      // 原生关闭窗口桥
-      window.__closeWindow = function () {
-        try {
-          window.webkit.messageHandlers.closeWindow.postMessage({});
-        } catch (e) {}
-      };
-    })();
-  `)
-
-  // 注入文件信息桥（推送模式）：__aqMediaInfo(url, headers) → Promise<{ok,status,finalUrl,mime,length,acceptRanges}>
-  await webView.evaluateJavaScript(`
-    (function () {
-      if (window.__aqMediaInfo) return;
-      window.__aqMediaCbs = window.__aqMediaCbs || {};
-      window.__aqMediaInfo = function (url, headers) {
-        return new Promise(function (resolve) {
-          var seq = (window.__aqMediaSeq = (window.__aqMediaSeq || 0) + 1);
-          var id = "aqm_" + Date.now() + "_" + seq;
-          var timer = setTimeout(function () {
-            delete window.__aqMediaCbs[id];
-            resolve(null);
-          }, 22000);
-          window.__aqMediaCbs[id] = function (t) {
-            clearTimeout(timer);
-            delete window.__aqMediaCbs[id];
-            try { resolve(JSON.parse(String(t || "null"))); } catch (e) { resolve(null); }
-          };
-          try {
-            window.webkit.messageHandlers.aqMediaInfo.postMessage({
-              __id: id, url: url, headers: headers || {}, timeout: 15,
-            });
-          } catch (e) {
-            clearTimeout(timer);
-            delete window.__aqMediaCbs[id];
-            resolve(null);
-          }
-        });
-      };
-      // 注入原生下载桥与进度桥
-      window.__aqDownloadCbs = window.__aqDownloadCbs || {};
-      window.__aqDlProgressCbs = window.__aqDlProgressCbs || {};
-      window.__aqDlProgress = function (id, data) {
-        if (window.__aqDlProgressCbs && window.__aqDlProgressCbs[id]) {
-          try { window.__aqDlProgressCbs[id](data); } catch (e) {}
-        }
-      };
-      window.__aqCancelDownload = function (id) {
-        try {
-          window.webkit.messageHandlers.aqCancelDownload.postMessage({ __id: id });
-        } catch (e) {}
-      };
-      window.__aqDownloadFile = function (url, filename, headers, customId) {
-        return new Promise(function (resolve) {
-          var seq = (window.__aqDlSeq = (window.__aqDlSeq || 0) + 1);
-          var id = customId || ("aqdl_" + Date.now() + "_" + seq);
-          var timer = setTimeout(function () {
-            delete window.__aqDownloadCbs[id];
-            delete window.__aqDlProgressCbs[id];
-            resolve({ ok: false, error: "下载超时" });
-          }, 85000);
-          window.__aqDownloadCbs[id] = function (res) {
-            clearTimeout(timer);
-            delete window.__aqDownloadCbs[id];
-            delete window.__aqDlProgressCbs[id];
-            resolve(res || { ok: false, error: "未返回结果" });
-          };
-          try {
-            window.webkit.messageHandlers.aqDownload.postMessage({
-              __id: id, url: url, filename: filename, headers: headers || {},
-            });
-          } catch (e) {
-            clearTimeout(timer);
-            delete window.__aqDownloadCbs[id];
-            delete window.__aqDlProgressCbs[id];
-            resolve({ ok: false, error: String(e) });
-          }
-        });
-      };
-      // 注入原生删除桥
-      window.__aqDeleteCbs = window.__aqDeleteCbs || {};
-      window.__aqDeleteFile = function (filename) {
-        return new Promise(function (resolve) {
-          var seq = (window.__aqDelSeq = (window.__aqDelSeq || 0) + 1);
-          var id = "aqdel_" + Date.now() + "_" + seq;
-          window.__aqDeleteCbs[id] = function (res) {
-            delete window.__aqDeleteCbs[id];
-            resolve(res || { ok: false });
-          };
-          try {
-            window.webkit.messageHandlers.aqDeleteDownload.postMessage({
-              __id: id, filename: filename,
-            });
-          } catch (e) {
-            delete window.__aqDeleteCbs[id];
-            resolve({ ok: false });
-          }
-        });
-      };
-      // 注入同步下载记录桥
-      window.__aqSyncDownloadsRecord = function (list) {
-        try {
-          window.webkit.messageHandlers.aqSaveDownloadsRecord.postMessage({ list: list || [] });
-        } catch (e) {}
-      };
-      // 注入最小化保活桥
-      window.__aqMinimize = function () {
-        try {
-          window.webkit.messageHandlers.minimizeWindow.postMessage({});
-        } catch (e) {}
-      };
-    })();
-  `)
 
   try {
     await webView.present({ fullscreen: true, navigationTitle: "音乐大合集" })
