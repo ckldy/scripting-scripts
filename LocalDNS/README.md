@@ -1,10 +1,58 @@
 # LocalDNS for Scripting App
 
-> **当前版本**：`v1.15.39 (Build 20261217)`  
+> **当前版本**：`v1.15.47 (Build 20261217)`  
 > **移植作者**：`vcncv`  
 > **上游开源**：[yyhoworks/LocalDNS](https://github.com/yyhoworks/LocalDNS)（对齐 UI `2026.11.21.1` / 内核 `FJMOS`）
 
 将 [yyhoworks/LocalDNS](https://github.com/yyhoworks/LocalDNS)（Rust DNS 核心 + 双皮肤 Web 控制台）完整转换为适配 **iOS Scripting App** 的本地高性能 DNS 服务与安全管理系统。
+
+### v1.15.47 Egern 第三批：widgets 小组件
+- 解析模块 `widgets`（name / script_name / env）并落库 `module_widgets`；新增 `app_modules.module_env` 列保存模块级 env，转换脚本发布时按**模块 > 小组件 > 脚本**合并；
+- 新增项目根 `widget.tsx`（Scripting 小组件能力）：请求 `/api/v1/egern/widget/render` 获取 DSL 并渲染为 SwiftUI 风格组件（`widget/stack/text/image/spacer/date` 子集），支持 `refreshAfter`、`Widget.parameter`（`moduleId::name`）与快照文件兜底；
+- 新增 widget 渲染沙箱（`egern-bridge.ts`）：在 LocalDNS 本地执行已发布的 generic 脚本（注入 `$httpClient`/`$persistentStore`/`$notification`/`$network`/`$utils`/`$environment` 与 `__EGERN_WIDGET_FAMILY`/`__EGERN_WIDGET_ENV`），校验并规范化 DSL，写快照 `web/data/egern_widget_snapshot.json`；
+- 模块卡片新增「🧩 小组件」弹窗：列出 widget、关联脚本状态与「设为当前 LocalDNS 小组件」；
+- 限制：渲染为子集兼容（复杂渐变、阴影裁剪、位图/SVG 图片作占位等近似处理）；新增 `widget.tsx` 后需重新加载 Scripting 脚本/小组件。
+
+### v1.15.46 Egern 第二批：http_captures + ctx.ssh
+- **http_captures**：解析简单数组与 `{includes, excludes}` 格式，落库 `module_http_captures`；新增 `POST /api/v1/surge/modules/:id/http-captures/start|stop`、`GET .../http-captures` 与 `GET /api/v1/surge/http-capture/status`；glob 映射为 Surge `on-disk` `pattern` 过滤器（include → `*://glob/*`，exclude → `-glob`），手动开启/停止，不自动开启；
+- **ctx.ssh**：新增 `egern-bridge` 本地桥（`/api/v1/egern/ssh/*`，仅回环 + `X-LocalDNS-Bridge` 令牌），基于 Scripting `SSHClient` 实现密码/ed25519/rsa 私钥连接、`exec`（支持 binary→base64）与 SFTP（readFile/writeFile/appendFile/readdir/mkdir/rm/rename），会话 5 分钟空闲回收；
+- 转换脚本适配器升 v3：实现 `ctx.ssh.connect()` → `{ exec, sftp, close }`，通过 `fetch`/`$httpClient` 调用本地桥，`LOCALDNS_BASE_URL` 可覆盖默认 `http://127.0.0.1:9099`；令牌持久化到 optimization_flags 并写入脚本内容哈希；
+- 模块工作台新增「🕸 HTTP 抓包」按钮与弹窗（展示 includes/excludes/过滤器、开始/停止/状态）；模块列表附加 `httpCaptureCount`/`widgetCount`。
+
+### v1.15.45 Egern 兼容第一批：domain_regex / dns.hosts / env_schema / ctx.compress
+- **domain_regex**：不再跳过；生成 `EGERN-REGEX` 哨兵，在 Hub 与单模块文本编译时转为 `SCRIPT,egern_rx_<hash>,<policy>` 规则，并在 `[Script]` 输出本地 `type=rule` 脚本（内容哈希命名、`engine=jsc`）；开头内联标志 `(?i)(?m)(?s)` 与 `\Q...\E` 自动转 JS RegExp，不支持语法告警跳过；
+- **dns.hosts**：新增 `module_dns_hosts` 表与 `DnsHostMapping`，解析 glob 主机、一域多 IP、域名别名与 IP→域名反向映射，接入 `LocalRecordsEngine`（A/AAAA/CNAME/PTR），模块启停/删除即时生效，不修改用户 `local_hosts` 原文；
+- **env_schema**：并入模块参数 schema（label / description / options / source），参数弹窗渲染说明与下拉选择；`default_value` 仅作占位不自动写入 env，用户显式设置的非空值覆盖脚本 env（模块 env > 脚本 env）；未设置项不写入 `custom_arguments`；
+- **ctx.compress**：`gzip/gunzip/deflate/inflate` 可用（按需内联 pako 2.1.0 纯 JS 实现，CompressionStream / `$utils.ungzip` 回退），`brotli/unbrotli` 需外部 Brotli 实现，缺失时返回 null 并告警；
+- **脚本发布**：适配器版本标记升级 v2，参数修改强制重发；旧版发布产物自动重新生成。
+
+### v1.15.44 完善 Egern 模块兼容（复查修复）
+- 模块自带的 `FINAL` 规则（Egern `default`）不再进入 Unified Hub 与单模块文本，避免覆盖用户主配置的兜底分流；
+- `rule_set` 指向 Egern YAML 规则集时，在导入/刷新/参数应用时异步抓取并用 YAML 解析器展开为普通 Surge 规则（REJECT 域下沉 DNS 拦截库），抓取失败则跳过并告警，不再输出 Surge 无法解析的 `RULE-SET`；
+- Egern 转换脚本改为**转换后内容哈希**文件名，发布路径持久化到新增列 `module_http_rules.script_published_path`，内容变化即换 URL，绕开 Surge 与 `/scripts` 的缓存；
+- Egern 脚本发布失败时直接跳过该脚本行，不再回落原始 ESM 脚本 URL；
+- `mitm.hostnames.excludes` 被通配 `includes` 覆盖时输出告警。
+
+### v1.15.43 精简原生界面：移除原生 VPN 与 Apple 描述文件方案
+- 删除「零外挂纯净闭环与引流详细指南」中的方案 1（Scripting 原生全局 VPN）与方案 2（Apple 原生加密 DNS 描述文件）；
+- 删除上方「原生系统级零外挂纯净闭环」专区及其 VPN / 描述文件状态与按钮，清理仅被其使用的函数；
+- 详细指南保留 Surge DoH、Shadowrocket、电脑/局域网设备接入，并重编号为方案 1 / 2 / 3，更新区尾说明。
+
+### v1.15.42 修复启动阶段境外 DNS 与代理域名引导死锁
+- **根因**：`refreshProxyBootstrapHosts()` 启动时从空集合学习代理节点域名，外部 `policy-path` 订阅拉取有概率因冷启动网络未就绪 4s 超时；此时集合里仍只有订阅链接主机名（非空），绕过“空列表保留旧值”保护，直接用残缺列表覆盖持久化引导集，导致全部真实节点域名（如 `*.oh-node.com`）丢失、代理节点连不上、经代理的境外 DoH 全灭；
+- **修复**：追踪 `/v1/proxies`、当前配置与每个 `policy-path` 订阅的完整性；任一来源失败或仅从策略名兜底时与旧值合并，只有完整刷新才替换；
+- **补充**：启动首次代理域名引导完成后调用一次 Surge `/v1/dns/flush`，清掉 LocalDNS 未就绪期间缓存回退 DNS/旧失败解析；
+- **验证**：`tools/test-proxy-bootstrap.ts` 覆盖“订阅失败不清空旧节点域名”“`/v1/proxies` 失败与订阅失败合并”“完整刷新可替换旧值”，并回归 `tools/test-fallback.ts`。
+
+### v1.15.41 修复境外上游 DNS 解析失败
+- 实测当前网络屏蔽 `1.1.1.1` / `1.0.0.1` / `8.8.8.8` / `8.8.4.4` / `9.9.9.9` 等 IP 型 DoH（直连超时），而 `cloudflare-dns.com` / `dns.quad9.net` 域名型 DoH 可用；
+- `BOOTSTRAP_HOSTS['cloudflare-dns.com']` 改为真实 CDN IP `104.16.249.249` / `104.16.248.249`（IPv6 同步补充），不再返回被封的 `1.1.1.1` / `1.0.0.1`；
+- 默认与幂等迁移将境外上游（`foreign` / `foreign_ecs`）改为域名型 DoH，移除历史默认 IP 型节点，保留用户自定义节点；`domestic` / `proxy` 不受影响。
+
+### v1.15.40 兼容 Egern YAML 模块
+- 自动识别 Egern 模块（`scriptings` / `mitm` / `rules` / `url_rewrites` / `header_rewrites` / `body_rewrites` / `map_locals` / `dns` / `compat_arguments`），转换为 LocalDNS 规则模型并进入 Unified Hub；
+- Egern 的 ESM 脚本（`export default async function(ctx)`）自动适配为 Surge 脚本（`ctx` → `$request`/`$response`/`$done`/`$httpClient`/`$persistentStore`/`$notification` 等），按内容哈希托管在 `/scripts/egern/`；
+- 导入、刷新、上游更新巡检与单模块 `.sgmodule` 订阅端点全链路支持 Egern 模块；REJECT 域名规则继续下沉 LocalDNS DNS 拦截库。
 
 ### v1.15.39 修复境外解析双点失效与代理节点全灭死锁
 - **根因实测**：

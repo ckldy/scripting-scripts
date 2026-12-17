@@ -25,6 +25,79 @@ export const UPDATE_NOTICE_SEEN_KEY = 'localdns_update_notice_seen_version';
 /** 新的在前；只有 version 与当前版本一致的那一条会被展示 */
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.15.47',
+    build: '20261217',
+    items: [
+      'Egern widgets 支持：解析 widgets（name/script_name/env）入 module_widgets 表；新增 app_modules.module_env 列，严格实现 模块 > 小组件 > 脚本 的 env 优先级',
+      '新增 LocalDNS 小组件入口 widget.tsx 与 /api/v1/egern/widget/render 沙箱：执行已发布 generic 脚本（注入 $httpClient/$persistentStore/$notification/$network/$utils/$environment 与 widgetFamily/widget env），规范化并渲染 widget/stack/text/image/spacer/date DSL，支持 refreshAfter 与快照离线兜底',
+      '模块工作台新增「🧩 小组件」弹窗：查看模块 widgets、关联脚本状态、设为当前 LocalDNS 小组件',
+    ],
+  },
+  {
+    version: '1.15.46',
+    build: '20261217',
+    items: [
+      'Egern http_captures 支持：解析数组/includes+excludes 格式并落库 module_http_captures；映射为 Surge on-disk pattern 过滤器，新增启停/状态 API；模块卡片「🕸 HTTP 抓包」弹窗手动开启（不自动开启）',
+      'Egern ctx.ssh 本地桥：新增 /api/v1/egern/ssh/*（回环 + X-LocalDNS-Bridge 令牌鉴权），基于 Scripting SSHClient 实现 password/ed25519/rsa 连接、exec 与 SFTP 读写/目录/删除/重命名；令牌持久化并写入转换脚本',
+      '转换脚本适配器 v3：实现 ctx.ssh.connect()/exec()/sftp()/close()（fetch 优先、$httpClient 回退，binary 自动 base64 转 Uint8Array）；模块级 env 与脚本 env 分离保存，发布时按模块优先合并',
+    ],
+  },
+  {
+    version: '1.15.45',
+    build: '20261217',
+    items: [
+      'Egern domain_regex 规则支持：不再跳过，编译为内容哈希托管的 Surge type=rule 规则脚本（engine=jsc），在 Unified Hub 与单模块文本输出 SCRIPT 规则；PCRE 常见写法（开头内联标志、\\Q...\\E）自动转 JS RegExp，不支持语法告警跳过',
+      'Egern dns.hosts 支持：新增 module_dns_hosts 表，解析 glob 主机、多 IP、域名别名与 IP 反向映射，接入 LocalRecordsEngine（A/AAAA/CNAME/PTR），模块启停/删除即时生效',
+      'Egern env_schema 支持：模块参数弹窗展示名称/说明/可选值下拉，default_value 仅作占位不自动写入 env；模块级 env / 用户设置优先于脚本 env；未设置项不写入 custom_arguments',
+      'ctx.compress 实现 gzip/gunzip/deflate/inflate：按需内联 pako（仅使用 compress 的脚本），WebKit CompressionStream 与 $utils.ungzip 作回退；brotli/unbrotli 需可用 Brotli 库，缺失时返回 null 并告警',
+      'Egern 转换脚本适配器升级 v2（含环境变量与压缩能力）；参数修改后强制重发脚本，旧版发布产物自动重新生成',
+    ],
+  },
+  {
+    version: '1.15.44',
+    build: '20261217',
+    items: [
+      'Egern 兼容复查修复：模块自带的 FINAL 规则（Egern default）不再进入 Unified Hub 与单模块文本，避免覆盖用户主配置的兜底分流',
+      'Egern rule_set 规则集 YAML（domain_set / domain_suffix_set / ip_cidr_set 等）改为导入/刷新时异步抓取并展开为普通 Surge 规则，REJECT 域下沉 LocalDNS DNS 拦截库；无法抓取时跳过并告警',
+      'Egern 转换脚本文件名改为转换后内容哈希，发布路径持久化到 module_http_rules.script_published_path；内容变化自动换新 URL，绕开 Surge 缓存',
+      'Egern 脚本发布失败时跳过该脚本行，不再回落原始 ESM 脚本 URL；通配 MITM include 覆盖 excludes 时输出告警',
+    ],
+  },
+  {
+    version: '1.15.43',
+    build: '20261217',
+    items: [
+      '移除原生 UI 中已不适用的 Scripting 原生 VPN 与 Apple 加密 DNS 描述文件入口：删除「原生系统级零外挂纯净闭环」专区及详细指南中的方案 1 / 方案 2',
+      '详细指南保留 Surge DoH、Shadowrocket、电脑/局域网设备接入，并重新编号为方案 1 / 2 / 3',
+    ],
+  },
+  {
+    version: '1.15.42',
+    build: '20261217',
+    items: [
+      '修复启动脚本有概率出现境外上游 DNS 全部失败：代理节点域名引导刷新在 Surge API 失败或外部订阅拉取超时时改为与已持久化域名合并，不再被 policy-path 链接主机名单条覆盖',
+      '启动首次代理域名引导完成后自动刷新一次 Surge DNS 缓存，清掉 LocalDNS 未就绪期间残留的回退解析/旧 SERVFAIL',
+    ],
+  },
+  {
+    version: '1.15.41',
+    build: '20261217',
+    items: [
+      '修复境外上游 DNS 解析失败：当前网络屏蔽 1.1.1.1 / 1.0.0.1 / 8.8.8.8 / 8.8.4.4 / 9.9.9.9 等 IP 型 DoH（直连超时），默认与迁移将境外上游改为域名型 cloudflare-dns.com / dns.quad9.net',
+      '修正 cloudflare-dns.com 的 bootstrap 静态地址：从被封的 1.1.1.1 / 1.0.0.1 改为真实 CDN IP 104.16.249.249 / 104.16.248.249（IPv6 同步补充）',
+      '迁移会移除历史默认的 IP 型境外节点并去重，保留用户自定义节点；domestic / proxy 配置不受影响',
+    ],
+  },
+  {
+    version: '1.15.40',
+    build: '20261217',
+    items: [
+      '兼容 Egern YAML 模块：自动识别 scriptings / mitm / rules / url_rewrites / header_rewrites / body_rewrites / map_locals / dns 等字段，转换为 LocalDNS 规则模型并进入 Unified Hub 输出',
+      'Egern 的 ESM 脚本（export default async function(ctx)）自动适配为 Surge 脚本：注入 ctx 适配层（request/response/respond/abort/http/storage/notify/device 等），转换副本按内容哈希托管在 /scripts/egern/',
+      '导入、刷新、上游更新巡检与单模块 .sgmodule 订阅端点全链路支持 Egern 模块，REJECT 域名规则继续下沉 LocalDNS DNS 拦截库',
+    ],
+  },
+  {
     version: '1.15.39',
     build: '20261217',
     items: [

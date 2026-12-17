@@ -9,8 +9,12 @@
  */
 
 import { Path, Script } from 'scripting';
-import { SurgeDatabase, moduleContentHash, type AppModule, type DnsRule, type HttpRule, type GeneralSetting, type ModuleArgumentItem } from './surge-db';
+import { SurgeDatabase, moduleContentHash, type AppModule, type DnsRule, type HttpRule, type GeneralSetting, type ModuleArgumentItem, type DnsHostMapping, type HttpCaptureConfig, type EgernWidgetDef } from './surge-db';
 import { isOverbroadRejectRule } from './rule-guard';
+import { isEgernModuleText, parseEgernModule, parseEgernRuleSetEntries, classifyEgernRuleLine, decodeEgernRegexRule, buildEgernDomainRegexRuleScript } from './egern-module';
+import { convertEgernScriptToSurge } from './egern-script';
+import { LocalRecordsEngine } from './records';
+import { getEgernBridgeToken } from './egern-token';
 import { Store } from './store';
 import {
   renderBuiltinWebRule,
@@ -34,6 +38,15 @@ export interface ParsedModuleContent {
   mitmHosts: string[];
   httpRules: HttpRule[];
   generalSettings: GeneralSetting[];
+  /** Egern dns.hosts 映射（按声明顺序） */
+  dnsHosts: DnsHostMapping[];
+  /** Egern http_captures 抓包声明 */
+  httpCaptures: HttpCaptureConfig;
+  /** Egern widgets 小组件声明 */
+  widgets: EgernWidgetDef[];
+  /** 模块级 env（Egern doc.env + env_schema 用户设置） */
+  moduleEnv: Record<string, string>;
+  format?: 'surge' | 'egern';
 }
 
 export interface SurgeOutboundState {
@@ -621,8 +634,8 @@ export class SurgeService {
     const modules = await this.db.getModules();
     for (const m of modules) {
       if (m.raw_content) {
-        const parsed = this.parseModuleText(m.id, m.raw_content);
-        await this.db.saveModuleRules(m.id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings);
+        const parsed = await this.parseModuleResolved(m.id, m.raw_content, undefined, m.source_url || undefined);
+        await this.db.saveModuleRules(m.id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings, parsed.dnsHosts || [], { httpCaptures: parsed.httpCaptures, widgets: parsed.widgets, moduleEnv: parsed.moduleEnv });
       }
     }
     await this.reloadDnsBlockCache();
@@ -685,6 +698,16 @@ export class SurgeService {
     this.canonicalLastMismatchDomain = '';
 
     this.hitCounterEnabled = (await this.db.getOptimizationFlag('opt.hit_counter', '0')) === '1';
+
+    // 刷新启用模块的 Egern dns.hosts 到本地记录引擎（resolver 热路径直接使用）
+    try {
+      const hosts = await this.db.getActiveDnsHosts();
+      LocalRecordsEngine.get().setModuleHosts(
+        hosts.map((h) => ({ pattern: h.pattern, values: h.values }))
+      );
+    } catch (e) {
+      console.warn('[dns-hosts] 刷新模块 dns.hosts 失败:', e);
+    }
   }
 
   private matchBlockCache(
@@ -824,8 +847,33 @@ export class SurgeService {
   public parseModuleText(
     moduleId: string,
     rawText: string,
-    userArguments?: Record<string, string>
+    userArguments?: Record<string, string>,
+    sourceUrl?: string
   ): ParsedModuleContent {
+    // 0. Egern YAML 模块：转换为现有 Surge 规则模型
+    if (isEgernModuleText(rawText)) {
+      const egernParsed = parseEgernModule(rawText, moduleId, userArguments, sourceUrl);
+      if (egernParsed) {
+        return {
+          name: egernParsed.name,
+          desc: egernParsed.desc,
+          system: egernParsed.system,
+          argumentsSchema: egernParsed.argumentsSchema,
+          argumentsDesc: egernParsed.argumentsDesc,
+          defaultArguments: egernParsed.defaultArguments,
+          dnsRules: egernParsed.dnsRules,
+          mitmHosts: egernParsed.mitmHosts,
+          httpRules: egernParsed.httpRules,
+          generalSettings: egernParsed.generalSettings,
+          dnsHosts: egernParsed.dnsHosts || [],
+          httpCaptures: egernParsed.httpCaptures || { includes: [], excludes: [] },
+          widgets: egernParsed.widgets || [],
+          moduleEnv: egernParsed.moduleEnv || {},
+          format: 'egern',
+        };
+      }
+    }
+
     // 1. 提取参数 Schema、描述与默认值
     const meta = parseModuleArgumentsMeta(rawText);
     const effectiveArgs = { ...meta.defaultValues, ...(userArguments || {}) };
@@ -1049,6 +1097,11 @@ export class SurgeService {
       mitmHosts: Array.from(mitmHosts),
       httpRules,
       generalSettings,
+      dnsHosts: [],
+      httpCaptures: { includes: [], excludes: [] },
+      widgets: [],
+      moduleEnv: {},
+      format: 'surge',
     };
   }
 
@@ -1067,7 +1120,7 @@ export class SurgeService {
     const existing = await this.db.getModule(id);
     const effectiveUserArgs = userArguments || existing?.custom_arguments;
 
-    const parsed = this.parseModuleText(id, rawContent, effectiveUserArgs);
+    const parsed = await this.parseModuleResolved(id, rawContent, effectiveUserArgs, sourceUrl || undefined);
     const finalName = name || parsed.name || id;
 
     const moduleObj: AppModule = {
@@ -1085,7 +1138,14 @@ export class SurgeService {
     };
 
     await this.db.saveModule(moduleObj);
-    await this.db.saveModuleRules(id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings);
+    await this.db.saveModuleRules(id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings, parsed.dnsHosts || [], { httpCaptures: parsed.httpCaptures, widgets: parsed.widgets, moduleEnv: parsed.moduleEnv });
+    if (parsed.format === 'egern') {
+      try {
+        await this.publishEgernScriptsForRules(id, parsed.httpRules, true);
+      } catch (e) {
+        console.warn('[importModule] publishEgernScripts failed:', e);
+      }
+    }
     if (/\/scripts\/youtube\/(?:response|ump|request|key)\.js/i.test(rawContent)) {
       try {
         await this.mirrorYouTubeScripts(true);
@@ -1107,9 +1167,16 @@ export class SurgeService {
     if (!mod) throw new Error('模块不存在');
     if (!mod.raw_content) throw new Error('模块无原始模板源码，无法应用参数');
 
-    const parsed = this.parseModuleText(id, mod.raw_content, customArguments);
+    const parsed = await this.parseModuleResolved(id, mod.raw_content, customArguments, mod.source_url || undefined);
     await this.db.saveModuleCustomArguments(id, customArguments);
-    await this.db.saveModuleRules(id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings);
+    await this.db.saveModuleRules(id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings, parsed.dnsHosts || [], { httpCaptures: parsed.httpCaptures, widgets: parsed.widgets, moduleEnv: parsed.moduleEnv });
+    if (parsed.format === 'egern') {
+      try {
+        await this.publishEgernScriptsForRules(id, parsed.httpRules, true);
+      } catch (e) {
+        console.warn('[applyModuleArguments] publishEgernScripts failed:', e);
+      }
+    }
     await this.reloadDnsBlockCache();
     this.scheduleSurgeSync();
     return parsed;
@@ -1124,12 +1191,252 @@ export class SurgeService {
     if (!mod) throw new Error('模块不存在');
     if (!mod.raw_content) throw new Error('模块无原始模板源码');
 
-    const parsed = this.parseModuleText(id, mod.raw_content, {});
+    const parsed = await this.parseModuleResolved(id, mod.raw_content, {}, mod.source_url || undefined);
     await this.db.saveModuleCustomArguments(id, {});
-    await this.db.saveModuleRules(id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings);
+    await this.db.saveModuleRules(id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings, parsed.dnsHosts || [], { httpCaptures: parsed.httpCaptures, widgets: parsed.widgets, moduleEnv: parsed.moduleEnv });
+    if (parsed.format === 'egern') {
+      try {
+        await this.publishEgernScriptsForRules(id, parsed.httpRules, true);
+      } catch (e) {
+        console.warn('[resetModuleArguments] publishEgernScripts failed:', e);
+      }
+    }
     await this.reloadDnsBlockCache();
     this.scheduleSurgeSync();
     return parsed;
+  }
+
+  // ==================== Egern 脚本适配与发布 ====================
+
+  private egernRuleSetCache = new Map<
+    string,
+    { at: number; entries: Array<{ type: string; value: string; noResolve: boolean }> }
+  >();
+
+  private async fetchEgernRuleSetEntries(
+    url: string
+  ): Promise<Array<{ type: string; value: string; noResolve: boolean }> | null> {
+    const now = Date.now();
+    const cached = this.egernRuleSetCache.get(url);
+    if (cached && now - cached.at < 30 * 60 * 1000) return cached.entries;
+    try {
+      const { text } = await this.fetchRemoteText(url);
+      const entries = parseEgernRuleSetEntries(text);
+      this.egernRuleSetCache.set(url, { at: now, entries });
+      return entries;
+    } catch (e) {
+      console.warn(`[egern] rule_set 抓取失败，已跳过: ${url}`, e);
+      return null;
+    }
+  }
+
+  /** 把 parseModuleText 产出的 EGERN-RULESET 哨兵异步展开为普通 Surge 规则 */
+  private async expandEgernRuleSets(moduleId: string, parsed: ParsedModuleContent): Promise<void> {
+    if (parsed.format !== 'egern') return;
+    if (!parsed.httpRules.some((r) => r.rule_type === 'rule' && r.pattern.startsWith('EGERN-RULESET,'))) return;
+    const nextHttp: HttpRule[] = [];
+    for (const r of parsed.httpRules) {
+      if (r.rule_type !== 'rule' || !r.pattern.startsWith('EGERN-RULESET,')) {
+        nextHttp.push(r);
+        continue;
+      }
+      const m = /^EGERN-RULESET,(.+),([^,]+)$/.exec(r.pattern);
+      if (!m) continue;
+      const url = m[1].trim();
+      const policy = m[2].trim();
+      const entries = await this.fetchEgernRuleSetEntries(url);
+      if (!entries) continue;
+      if (!entries.length) {
+        console.warn(`[egern] rule_set 为空或包含不支持的规则类型，已跳过: ${url}`);
+        continue;
+      }
+      for (const en of entries) {
+        let line = `${en.type},${en.value},${policy}`;
+        // Surge 的 no-resolve 仅适用于 IP 类规则（IP-CIDR / IP-CIDR6 / GEOIP / IP-ASN）
+        if (en.noResolve && ['IP-CIDR', 'IP-CIDR6', 'GEOIP', 'IP-ASN'].includes(en.type)) line += ',no-resolve';
+        const classified = classifyEgernRuleLine(moduleId, line);
+        if ((classified as HttpRule).rule_type === 'rule') nextHttp.push(classified as HttpRule);
+        else parsed.dnsRules.push(classified as DnsRule);
+      }
+    }
+    parsed.httpRules = nextHttp;
+  }
+
+  /** 解析 +（Egern）异步展开 rule_set；落库/订阅/刷新统一入口 */
+  private async parseModuleResolved(
+    moduleId: string,
+    rawText: string,
+    userArguments?: Record<string, string>,
+    sourceUrl?: string
+  ): Promise<ParsedModuleContent> {
+    const parsed = this.parseModuleText(moduleId, rawText, userArguments, sourceUrl);
+    if (parsed.format === 'egern') {
+      try {
+        await this.expandEgernRuleSets(moduleId, parsed);
+      } catch (e) {
+        console.warn('[egern] expand rule_set failed:', e);
+      }
+    }
+    return parsed;
+  }
+
+  private egernScriptBaseName(rule: HttpRule): string {
+    return (
+      String(rule.script_name || 'script')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 40) || 'script'
+    );
+  }
+
+  private egernVerifiedPaths = new Set<string>();
+  private pakoVendorCache: string | null = null;
+
+  private egernScriptAbs(relPath: string): string {
+    return Path.join(Script.directory, 'web', 'scripts', relPath);
+  }
+
+  /** 读取内联到转换脚本的 pako 源码（仅当 Egern 脚本使用 ctx.compress 时注入） */
+  private async getPakoVendorSource(): Promise<string | undefined> {
+    if (this.pakoVendorCache !== null) return this.pakoVendorCache || undefined;
+    try {
+      const p = Path.join(Script.directory, 'web', 'scripts', 'vendor', 'pako.min.js');
+      if (FileManager.existsSync(p)) {
+        this.pakoVendorCache = (await FileManager.readAsString(p)) || '';
+      } else {
+        this.pakoVendorCache = '';
+      }
+    } catch {
+      this.pakoVendorCache = '';
+    }
+    return this.pakoVendorCache || undefined;
+  }
+
+  private parseEgernEnv(rule: HttpRule): Record<string, string> {
+    if (!rule.argument) return {};
+    try {
+      const obj = JSON.parse(rule.argument);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(obj)) out[k] = v === null || v === undefined ? '' : String(v);
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * 把 Egern domain_regex 编译为 Surge type=rule 规则脚本并发布（内容哈希命名）。
+   * 返回脚本名（egern_rx_<sha12>）与 web/ 下相对路径。
+   */
+  private async ensureEgernRegexRulePublished(pattern: string): Promise<{ name: string; relPath: string } | null> {
+    const built = buildEgernDomainRegexRuleScript(pattern);
+    if (!built) {
+      console.warn(`[egern] domain_regex 无法转换为 JS RegExp，已跳过: ${pattern}`);
+      return null;
+    }
+    try {
+      const sha = Crypto.sha256(Data.fromRawString(built.script, 'utf-8')).toHexString().slice(0, 12);
+      const name = `egern_rx_${sha}`;
+      const relPath = `egern/${name}.js`;
+      const absPath = this.egernScriptAbs(relPath);
+      if (!FileManager.existsSync(absPath)) {
+        const dir = Path.join(Script.directory, 'web', 'scripts', 'egern');
+        try {
+          await FileManager.createDirectory(dir, true);
+        } catch {}
+        await FileManager.writeAsString(absPath, built.script);
+      }
+      return { name, relPath };
+    } catch (e) {
+      console.warn(`[egern] domain_regex 规则脚本发布失败: ${pattern}`, e);
+      return null;
+    }
+  }
+
+  /** 抓取 Egern 脚本并转换发布到 web/scripts/egern/；返回 web/ 下相对路径（egern/xxx.js） */
+  public async ensureEgernScriptPublished(
+    moduleId: string,
+    rule: HttpRule,
+    force = false
+  ): Promise<string | null> {
+    if (!rule.target || !/^https?:\/\//i.test(rule.target)) return null;
+    if (!force && rule.script_published_path) {
+      const existingAbs = this.egernScriptAbs(rule.script_published_path);
+      if (FileManager.existsSync(existingAbs)) {
+        if (this.egernVerifiedPaths.has(rule.script_published_path)) return rule.script_published_path;
+        try {
+          const existingText = await FileManager.readAsString(existingAbs);
+          if (existingText.includes('LocalDNS Egern -> Surge (v3)')) {
+            this.egernVerifiedPaths.add(rule.script_published_path);
+            return rule.script_published_path;
+          }
+        } catch {
+          this.egernVerifiedPaths.add(rule.script_published_path);
+          return rule.script_published_path;
+        }
+      }
+    }
+    try {
+      const { text } = await this.fetchRemoteText(rule.target);
+      if (!text || !text.trim()) return null;
+      const usesCompress =
+        /\bcompress\s*(?:\.\s*[A-Za-z_$]|\[)/.test(text) || /\bctx\s*\.\s*compress\b/.test(text);
+      const pakoSource = usesCompress ? await this.getPakoVendorSource() : undefined;
+      let moduleEnv: Record<string, string> = {};
+      try {
+        moduleEnv = await this.db.getModuleEnv(moduleId);
+      } catch {}
+      const converted = convertEgernScriptToSurge(text, {
+        name: rule.script_name || 'egern',
+        type: rule.sub_type,
+        env: { ...this.parseEgernEnv(rule), ...moduleEnv },
+        bridgeToken: await getEgernBridgeToken(this.db),
+        requiresBody: Boolean(rule.requires_body),
+        binaryBody: Boolean(rule.binary_body),
+        cron: rule.sub_type === 'cron' ? rule.pattern : undefined,
+        sourceUrl: rule.target,
+        pakoSource,
+      });
+      // 文件名使用转换后内容哈希：内容变化即换 URL，绕开 Surge 远程脚本缓存与 /scripts 的 immutable 缓存
+      const sha = Crypto.sha256(Data.fromRawString(converted, 'utf-8')).toHexString().slice(0, 12);
+      const relPath = `egern/${this.egernScriptBaseName(rule)}.${sha}.js`;
+      const absPath = this.egernScriptAbs(relPath);
+      if (!FileManager.existsSync(absPath)) {
+        const dir = Path.join(Script.directory, 'web', 'scripts', 'egern');
+        try {
+          await FileManager.createDirectory(dir, true);
+        } catch {}
+        await FileManager.writeAsString(absPath, converted);
+      }
+      this.egernVerifiedPaths.add(relPath);
+      if (rule.id !== undefined) {
+        try {
+          await this.db.setModuleHttpRulePublishedPath(rule.id, relPath);
+          rule.script_published_path = relPath;
+        } catch (e) {
+          console.warn('[egern] 回写发布路径失败:', e);
+        }
+      }
+      return relPath;
+    } catch (e) {
+      console.warn(`[egern] publish script failed (${rule.script_name || rule.target}):`, e);
+      return null;
+    }
+  }
+
+  private async publishEgernScriptsForRules(moduleId: string, _rules: HttpRule[], force = false): Promise<number> {
+    let count = 0;
+    let rows: HttpRule[] = [];
+    try {
+      rows = await this.db.listModuleHttpRules(moduleId);
+    } catch {}
+    for (const r of rows) {
+      if (r.rule_type !== 'script' || r.script_format !== 'egern') continue;
+      const rel = await this.ensureEgernScriptPublished(moduleId, r, force);
+      if (rel) count++;
+    }
+    return count;
   }
 
   // ==================== 统一聚合模块编译 (/surge/hub.sgmodule) ====================
@@ -1209,6 +1516,9 @@ export class SurgeService {
     // [Rule] (四层端口拦截如 DEST-PORT，以及非 REJECT 规则如 DOMAIN,bsbsb.top,DIRECT/PROXY)
     const hubRules = httpRules.filter((r) => r.rule_type === 'rule');
     const protectedHosts = getResolverProtectedHosts();
+    // Egern domain_regex 哨兵编译出的 SCRIPT 规则脚本：name → web/相对路径
+    const regexRuleScripts = new Map<string, string>();
+    const regexRuleLines = new Set<string>();
     sections.push('[Rule]');
     // 关键红线：拦截 QUIC (UDP 443)，迫使客户端回退 TCP 以便 MITM 解密与去广告脚本介入（最高优先级）
     sections.push('# 拦截 QUIC (UDP 443)，迫使客户端回退 TCP 以便 MITM 解密与脚本去广告');
@@ -1232,7 +1542,30 @@ export class SurgeService {
       // 护栏：零域名规则一旦过宽（如 .*(ad|banner…).*）会把正常页面资源全 REJECT，
       // 曾导致 www.youtube.com 的 CSS/JS 被拦光、整页空白，这里在编译期直接拦住。
       let skippedProtected = 0;
+      let skippedFinal = 0;
+      let skippedRegex = 0;
       for (const hr of hubRules) {
+        // 模块自带的 FINAL 规则不进 Unified Hub：否则会覆盖用户主配置的兜底分流
+        if (/^FINAL(\s*,|$)/i.test((hr.pattern || '').trim())) {
+          skippedFinal++;
+          continue;
+        }
+        // Egern domain_regex → SCRIPT 规则（本地 type=rule 脚本）
+        const rx = decodeEgernRegexRule(hr.pattern);
+        if (rx) {
+          const pub = await this.ensureEgernRegexRulePublished(rx.pattern);
+          if (!pub) {
+            skippedRegex++;
+            continue;
+          }
+          regexRuleScripts.set(pub.name, pub.relPath);
+          const scriptRuleLine = `SCRIPT,${pub.name},${rx.policy}`;
+          if (!regexRuleLines.has(scriptRuleLine)) {
+            regexRuleLines.add(scriptRuleLine);
+            sections.push(scriptRuleLine);
+          }
+          continue;
+        }
         // 解析器自身上游保护：过滤模块带入的 DOMAIN,dns.google,REJECT 等规则，
         // 否则 Surge 在 DNS 解析前直接拒绝，导致对应 DoH 节点永久死号。
         if (isRuleRejectingProtectedUpstream(hr.pattern, protectedHosts)) {
@@ -1248,6 +1581,12 @@ export class SurgeService {
       }
       if (skippedProtected > 0) {
         console.log(`[compile] 解析器上游保护：已跳过 ${skippedProtected} 条拦截上游域名的 REJECT 规则`);
+      }
+      if (skippedFinal > 0) {
+        console.log(`[compile] 模块 FINAL 规则不进入 Unified Hub（避免覆盖用户兜底分流）：已跳过 ${skippedFinal} 条`);
+      }
+      if (skippedRegex > 0) {
+        console.warn(`[compile] domain_regex 无法转换为 SCRIPT 规则，已跳过 ${skippedRegex} 条`);
       }
     }
     sections.push('');
@@ -1321,7 +1660,7 @@ export class SurgeService {
 
     // [Script]
     const scripts = httpRules.filter((r) => r.rule_type === 'script');
-    if (scripts.length > 0) {
+    if (scripts.length > 0 || regexRuleScripts.size > 0) {
       sections.push('[Script]');
       let idx = 1;
 
@@ -1379,6 +1718,7 @@ export class SurgeService {
           String(sc.max_size ?? ''),
           sc.binary_body ? '1' : '0',
           sc.engine || '',
+          sc.script_format || '',
         ].join('\u0000');
         if (dedupeScripts) {
           if (seenScriptConfigs.has(dedupeKey)) {
@@ -1395,6 +1735,23 @@ export class SurgeService {
         let effectiveTarget = localScriptMap.get(sc.target) || sc.target;
         let scriptEngine = sc.engine;
 
+        if (sc.script_format === 'egern') {
+          // Egern 脚本是 ESM + ctx API，不能直接交给 Surge：
+          // 抓取原文 → 适配为 Surge 脚本 → 写入 web/scripts/egern/ 本地托管。
+          // 发布失败时直接跳过该脚本，绝不回落原始 Egern ESM 脚本（Surge 无法执行）。
+          let rel: string | null = null;
+          try {
+            rel = await this.ensureEgernScriptPublished(sc.module_id, sc, false);
+          } catch (e) {
+            console.warn('[compile] egern script publish error:', e);
+          }
+          if (!rel) {
+            console.warn(`[compile] egern script not published, skipped: ${sc.script_name || sc.target}`);
+            continue;
+          }
+          effectiveTarget = `${baseUrl}/scripts/${rel}`;
+          scriptEngine = 'webview';
+        } else {
         // YouTube Enhance 脚本（仅 App 端）：
         // 发布本地 JSC 兼容不可变副本（注入纯 JS TextEncoder/TextDecoder + 浏览器媒体流旁路守卫），
         // 确保在 Surge jsc 引擎下零异常、毫秒级执行，绝不回落到原始远程脚本配 engine=jsc 崩溃。
@@ -1413,9 +1770,14 @@ export class SurgeService {
         } else if (useLocalScripts && !localScriptMap.has(sc.target) && sc.target.includes('gholts/surge')) {
           console.warn(`[compile] no local mirror for YouTube script, fallback remote: ${sc.target}`);
         }
+        }
 
         const parts = [`type=${sc.sub_type}`];
-        if (sc.pattern) {
+        if (sc.sub_type === 'cron') {
+          parts.push(`cronexp="${(sc.pattern || '').replace(/"/g, '\\"')}"`);
+        } else if (sc.sub_type === 'event') {
+          parts.push(`event-name=${sc.pattern || 'network-changed'}`);
+        } else if (sc.sub_type !== 'generic' && sc.pattern) {
           let cleanPattern = sc.pattern.replace(/^["']|["']$/g, '');
           if (cleanPattern.includes(',') || cleanPattern.includes(' ') || cleanPattern.includes('"')) {
             parts.push(`pattern="${cleanPattern.replace(/"/g, '\\"')}"`);
@@ -1442,6 +1804,9 @@ export class SurgeService {
         if (sc.timeout !== undefined) parts.push(`timeout=${sc.timeout}`);
         parts.push(`script-path=${effectiveTarget}`);
         sections.push(`${scName} = ${parts.join(',')}`);
+      }
+      for (const [rxName, rxRel] of regexRuleScripts) {
+        sections.push(`${rxName} = type=rule,script-path=${baseUrl}/scripts/${rxRel},engine=jsc`);
       }
       sections.push('');
     }
@@ -1522,14 +1887,157 @@ export class SurgeService {
 
   /**
    * 获取脱水清洗后的单模块内容（保留原模块全部元数据、原脚本名、参数模板、Map Local、Body Rewrite、DEST-PORT等）
+   * Egern YAML 模块则输出等价 Surge 模块文本（脚本指向本地转换副本）
    */
-  public async getCleanedModuleContent(id: string): Promise<string | null> {
+  public async getCleanedModuleContent(id: string, baseUrl = 'http://127.0.0.1:9099'): Promise<string | null> {
     await this.init();
     const mod = await this.db.getModule(id);
     if (!mod || !mod.raw_content) return null;
 
+    if (isEgernModuleText(mod.raw_content)) {
+      const parsed = await this.parseModuleResolved(id, mod.raw_content, mod.custom_arguments, mod.source_url || undefined);
+      return await this.buildEgernSurgeModuleText(id, parsed, baseUrl);
+    }
+
     const res = this.cleanModuleForSurge(mod.raw_content, id);
     return res.cleanedContent;
+  }
+
+  private async buildEgernSurgeModuleText(id: string, parsed: ParsedModuleContent, baseUrl: string): Promise<string> {
+    const lines: string[] = [];
+    lines.push(`#!name=${parsed.name || id}`);
+    if (parsed.desc) lines.push(`#!desc=${parsed.desc}`);
+    lines.push('# Converted from Egern module by LocalDNS');
+    lines.push('');
+
+    const allRuleLines = parsed.httpRules.filter((r) => r.rule_type === 'rule');
+    const finalRules = allRuleLines.filter((r) => /^FINAL(\s*,|$)/i.test((r.pattern || '').trim()));
+    if (finalRules.length > 0) {
+      console.log(`[egern] 单模块文本跳过 FINAL 规则 ${finalRules.length} 条（避免覆盖用户兜底分流）`);
+    }
+    const regexScripts = new Map<string, string>();
+    const ruleLines: string[] = [];
+    let skippedRegex = 0;
+    for (const r of allRuleLines) {
+      const pat = (r.pattern || '').trim();
+      if (/^FINAL(\s*,|$)/i.test(pat)) continue;
+      const rx = decodeEgernRegexRule(pat);
+      if (rx) {
+        const pub = await this.ensureEgernRegexRulePublished(rx.pattern);
+        if (!pub) {
+          skippedRegex++;
+          continue;
+        }
+        regexScripts.set(pub.name, pub.relPath);
+        ruleLines.push(`SCRIPT,${pub.name},${rx.policy}`);
+        continue;
+      }
+      ruleLines.push(r.pattern);
+    }
+    if (skippedRegex > 0) {
+      console.warn(`[egern] 单模块文本：domain_regex 无法转换为 SCRIPT 规则，已跳过 ${skippedRegex} 条`);
+    }
+    if (ruleLines.length > 0) {
+      lines.push('[Rule]');
+      for (const line of ruleLines) lines.push(line);
+      lines.push('');
+    }
+    if (parsed.mitmHosts.length > 0) {
+      lines.push('[MITM]');
+      lines.push(`hostname = %APPEND% ${parsed.mitmHosts.join(', ')}`);
+      lines.push('');
+    }
+    const rewrites = parsed.httpRules.filter((r) => r.rule_type === 'rewrite');
+    if (rewrites.length > 0) {
+      lines.push('[URL Rewrite]');
+      for (const rw of rewrites) lines.push(`${rw.pattern} ${rw.target}`);
+      lines.push('');
+    }
+    const headers = parsed.httpRules.filter((r) => r.rule_type === 'header');
+    if (headers.length > 0) {
+      lines.push('[Header Rewrite]');
+      for (const hr of headers) lines.push(`${hr.pattern} ${hr.target}`);
+      lines.push('');
+    }
+    const bodies = parsed.httpRules.filter((r) => r.rule_type === 'body-rewrite');
+    if (bodies.length > 0) {
+      lines.push('[Body Rewrite]');
+      for (const br of bodies) lines.push(`${br.sub_type} ${br.pattern} ${br.target}`);
+      lines.push('');
+    }
+    const mapLocals = parsed.httpRules.filter((r) => r.rule_type === 'map-local');
+    if (mapLocals.length > 0) {
+      lines.push('[Map Local]');
+      for (const ml of mapLocals) lines.push(`${ml.pattern} ${ml.target}`);
+      lines.push('');
+    }
+    const scripts = parsed.httpRules.filter((r) => r.rule_type === 'script');
+    if (scripts.length > 0 || regexScripts.size > 0) {
+      let dbRules: HttpRule[] = [];
+      try {
+        dbRules = await this.db.listModuleHttpRules(id);
+      } catch {}
+      lines.push('[Script]');
+      let idx = 1;
+      for (const sc of scripts) {
+        let target = sc.target;
+        let engine = sc.engine;
+        if (sc.script_format === 'egern') {
+          const matched = dbRules.find(
+            (r) =>
+              r.rule_type === 'script' &&
+              r.script_format === 'egern' &&
+              (r.script_name || '') === (sc.script_name || '') &&
+              (r.target || '') === (sc.target || '') &&
+              (r.sub_type || '') === (sc.sub_type || '') &&
+              (r.pattern || '') === (sc.pattern || '')
+          );
+          let rel: string | null = null;
+          try {
+            rel = await this.ensureEgernScriptPublished(id, matched || sc, false);
+          } catch {}
+          if (!rel) {
+            console.warn(`[egern] script not published, skipped in module text: ${sc.script_name || sc.target}`);
+            continue;
+          }
+          target = `${baseUrl}/scripts/${rel}`;
+          engine = 'webview';
+        }
+        if (!target || (!target.startsWith('http://') && !target.startsWith('https://'))) continue;
+        const scName = sc.script_name || `localdns_egern_sc_${idx++}`;
+        const parts = [`type=${sc.sub_type}`];
+        if (sc.sub_type === 'cron') {
+          parts.push(`cronexp="${(sc.pattern || '').replace(/"/g, '\\"')}"`);
+        } else if (sc.sub_type === 'event') {
+          parts.push(`event-name=${sc.pattern || 'network-changed'}`);
+        } else if (sc.sub_type !== 'generic' && sc.pattern) {
+          const cleanPattern = sc.pattern.replace(/^["']|["']$/g, '');
+          if (cleanPattern.includes(',') || cleanPattern.includes(' ') || cleanPattern.includes('"')) {
+            parts.push(`pattern="${cleanPattern.replace(/"/g, '\\"')}"`);
+          } else {
+            parts.push(`pattern=${cleanPattern}`);
+          }
+        }
+        if (sc.argument) {
+          const rawArg = sc.argument.trim();
+          const inner = rawArg.startsWith('"') && rawArg.endsWith('"') && rawArg.length >= 2 ? rawArg.slice(1, -1) : rawArg;
+          parts.push(`argument="${inner}"`);
+        }
+        if (sc.requires_body) parts.push('requires-body=1');
+        const maxSize = clampScriptMaxSize(sc.max_size);
+        if (maxSize !== undefined) parts.push(`max-size=${maxSize}`);
+        if (sc.binary_body) parts.push('binary-body-mode=1');
+        if (engine) parts.push(`engine=${engine}`);
+        if (sc.timeout !== undefined) parts.push(`timeout=${sc.timeout}`);
+        parts.push(`script-path=${target}`);
+        lines.push(`${scName} = ${parts.join(',')}`);
+      }
+      for (const [rxName, rxRel] of regexScripts) {
+        lines.push(`${rxName} = type=rule,script-path=${baseUrl}/scripts/${rxRel},engine=jsc`);
+      }
+      lines.push('');
+    }
+    return lines.join('\n');
   }
 
   // ==================== Surge HTTP API Client ====================
@@ -1695,6 +2203,8 @@ export class SurgeService {
   }> {
     const hosts = new Set<string>();
     const sources: string[] = [];
+    const prevStored = Store.get().getSurgeProxyHosts();
+    let refreshIncomplete = false;
 
     const detailed = await this.callSurgeApi('/v1/proxies');
     if (detailed.ok && detailed.data && typeof detailed.data === 'object') {
@@ -1714,11 +2224,13 @@ export class SurgeService {
       }
       if (count > 0) sources.push('proxies');
     }
+    if (!detailed.ok) refreshIncomplete = true;
 
     // Surge 6 只暴露敏感字段全遮的 [Proxy]，必须 sensitive=1 才能看到真实主机名。
     // 这里只抽取第 2 个字段（host）与 policy-path 节点 host，其它字段（含密码）读完即丢，不落盘不打日志。
     const profileRes = await this.callSurgeApi('/v1/profiles/current?sensitive=1');
     const profileText = (profileRes.data as any)?.profile;
+    if (!profileRes.ok || typeof profileText !== 'string') refreshIncomplete = true;
     if (profileRes.ok && typeof profileText === 'string') {
       const localHosts = this.extractProxyHostsFromProfile(profileText, false);
       for (const h of localHosts) hosts.add(h);
@@ -1743,6 +2255,7 @@ export class SurgeService {
         if (this.cachedPolicyPathHosts.length === 0 || now - this.lastPolicyPathFetchAt > 10 * 60 * 1000) {
           const fetchedHosts = new Set<string>();
           for (const pUrl of policyPaths) {
+            let fetchedForUrl = 0;
             for (const ua of ['Surge iOS/3231', 'Clash']) {
               const ctrl = new AbortController();
               const timer = setTimeout(() => ctrl.abort(), 4000);
@@ -1755,7 +2268,10 @@ export class SurgeService {
                   const subText = await resp.text();
                   const extracted = this.extractProxyHostsFromSubscription(subText);
                   for (const h of extracted) fetchedHosts.add(h);
-                  if (extracted.length > 0) break; // Surge 格式已提取到节点则无需再试 Clash UA
+                  if (extracted.length > 0) {
+                    fetchedForUrl = extracted.length;
+                    break; // Surge 格式已提取到节点则无需再试 Clash UA
+                  }
                 }
               } catch {
                 // 静默忽略拉取失败
@@ -1763,6 +2279,8 @@ export class SurgeService {
                 clearTimeout(timer);
               }
             }
+            // 任一订阅未拉到节点域名（冷启动网络未就绪/超时）都不能视为完整刷新
+            if (fetchedForUrl === 0) refreshIncomplete = true;
           }
           if (fetchedHosts.size > 0) {
             this.cachedPolicyPathHosts = Array.from(fetchedHosts);
@@ -1799,19 +2317,27 @@ export class SurgeService {
         if (!matches) continue;
         for (const m of matches) if (this.isNodeHostname(m)) hosts.add(m);
       }
-      if (hosts.size > 0) sources.push('policies-names');
+      if (hosts.size > 0) {
+        sources.push('policies-names');
+        refreshIncomplete = true; // 仅从策略名猜测属于兜底来源，必须与旧值合并
+      }
     }
 
     const source = sources.join('+');
 
-    const list = Array.from(hosts).sort();
+    const learned = Array.from(hosts).sort();
     // 一条都没学到时保留原值，防止接口变更/引擎未启动把引导集清空
-    if (list.length === 0) {
-      return { ok: true, hosts: Store.get().getSurgeProxyHosts(), source: source || 'empty' };
+    if (learned.length === 0) {
+      return { ok: true, hosts: prevStored, source: source || 'empty' };
     }
 
-    const prev = Store.get().getSurgeProxyHosts();
-    const changed = prev.length !== list.length || prev.some((h, i) => h !== list[i]);
+    // 关键：不完整刷新（Surge API 失败、订阅拉取超时、仅从策略名兜底）只能与旧值合并。
+    // 否则启动早期订阅拉取失败时，hosts 里只剩 policy-path 链接主机名，会把全部真实节点域名
+    // 覆盖掉，导致代理节点域名失去国内直连解析，境外 DoH 经代理全灭。
+    const merged = new Set<string>(refreshIncomplete ? prevStored : []);
+    for (const h of learned) merged.add(h);
+    const list = Array.from(merged).sort();
+    const changed = prevStored.length !== list.length || prevStored.some((h, i) => h !== list[i]);
     if (changed) {
       Store.get().setSurgeProxyHosts(list);
       try {
@@ -2340,6 +2866,99 @@ export class SurgeService {
       }
     }
     return killed;
+  }
+
+  // ==================== Egern http_captures ↔ Surge HTTP Capture ====================
+
+  /** 把 Egern http_captures 映射为 Surge on-disk pattern 过滤器 */
+  public buildSurgeCaptureFilter(cfg: HttpCaptureConfig): { scope: 'on-disk'; httpOnly: boolean; type: 'pattern'; keywords: string[] } {
+    const includes = (cfg?.includes || []).map((s) => String(s || '').trim()).filter(Boolean);
+    const excludes = (cfg?.excludes || []).map((s) => String(s || '').trim()).filter(Boolean);
+    const stripScheme = (s: string) => s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+    const keywords: string[] = [];
+    for (const inc of includes) {
+      const glob = stripScheme(inc);
+      if (glob) keywords.push(`*://${glob}/*`);
+    }
+    for (const exc of excludes) {
+      const glob = stripScheme(exc);
+      if (glob) keywords.push(`-${glob}`);
+    }
+    return { scope: 'on-disk', httpOnly: true, type: 'pattern', keywords };
+  }
+
+  public async getModuleHttpCaptureInfo(moduleId: string): Promise<{ moduleId: string; captures: HttpCaptureConfig; filter: any }> {
+    const captures = await this.db.getModuleHttpCaptures(moduleId);
+    return { moduleId, captures, filter: this.buildSurgeCaptureFilter(captures) };
+  }
+
+  /** 手动触发：将模块 http_captures 写入 Surge on-disk 过滤器并开启 HTTP Capture */
+  public async startSurgeHttpCapture(moduleId: string): Promise<{
+    ok: boolean;
+    captures: HttpCaptureConfig;
+    filterPayload: any;
+    filterResult?: any;
+    enableResult?: any;
+    error?: string;
+  }> {
+    const captures = await this.db.getModuleHttpCaptures(moduleId);
+    if (!captures.includes.length && !captures.excludes.length) {
+      return { ok: false, captures, filterPayload: null, error: '该模块未声明 http_captures' };
+    }
+    if (!captures.includes.length) {
+      return { ok: false, captures, filterPayload: null, error: 'http_captures 至少需要一个 includes 规则' };
+    }
+    const filterPayload = this.buildSurgeCaptureFilter(captures);
+    const filtRes = await this.callSurgeApi('/v1/capture/filters', 'POST', filterPayload);
+    if (!filtRes.ok) {
+      return {
+        ok: false,
+        captures,
+        filterPayload,
+        filterResult: filtRes.data,
+        error: filtRes.error || `设置抓包过滤器失败 (HTTP ${filtRes.status})`,
+      };
+    }
+    const enableRes = await this.callSurgeApi('/v1/features/capture', 'POST', { enabled: true });
+    if (!enableRes.ok) {
+      return {
+        ok: false,
+        captures,
+        filterPayload,
+        filterResult: filtRes.data,
+        enableResult: enableRes.data,
+        error: enableRes.error || `开启 HTTP Capture 失败 (HTTP ${enableRes.status})`,
+      };
+    }
+    return { ok: true, captures, filterPayload, filterResult: filtRes.data, enableResult: enableRes.data };
+  }
+
+  public async stopSurgeHttpCapture(): Promise<{ ok: boolean; data?: any; filterReset?: boolean; error?: string }> {
+    const res = await this.callSurgeApi('/v1/features/capture', 'POST', { enabled: false });
+    if (!res.ok) return { ok: false, data: res.data, error: res.error || `HTTP ${res.status}` };
+    let filterReset = false;
+    try {
+      const reset = await this.callSurgeApi('/v1/capture/filters', 'POST', {
+        scope: 'on-disk',
+        httpOnly: false,
+        type: 'off',
+        keywords: [],
+      });
+      filterReset = Boolean(reset.ok);
+    } catch {}
+    return { ok: true, data: res.data, filterReset };
+  }
+
+  public async getSurgeHttpCaptureStatus(): Promise<{ ok: boolean; enabled?: boolean; active?: string; filter?: any; error?: string }> {
+    const feat = await this.callSurgeApi('/v1/features/capture');
+    if (!feat.ok) return { ok: false, error: feat.error || `HTTP ${feat.status}` };
+    const filtersRes = await this.callSurgeApi('/v1/capture/filters');
+    return {
+      ok: true,
+      enabled: Boolean(feat.data?.enabled),
+      active: filtersRes.ok ? filtersRes.data?.active : undefined,
+      filter: filtersRes.ok ? filtersRes.data?.filters?.['on-disk'] : undefined,
+    };
   }
 
   // ==================== Surge TF436 Saved Capture Sessions ====================
@@ -3014,7 +3633,7 @@ export class SurgeService {
     if (!mod.source_url || !this.isUpstreamSource(mod.source_url)) return { updated: false, changed: false, rules: 0, error: '本地模块无远程更新源' };
     try {
       const { text, finalUrl } = await this.fetchRemoteText(mod.source_url);
-      const parsed = this.parseModuleText(id, text, mod.custom_arguments);
+      const parsed = await this.parseModuleResolved(id, text, mod.custom_arguments, finalUrl || mod.source_url || undefined);
       const beforeHash = mod.content_hash || moduleContentHash(mod.raw_content);
       const nextHash = moduleContentHash(text);
       const changed = Boolean(nextHash && nextHash !== beforeHash);
@@ -3033,7 +3652,14 @@ export class SurgeService {
         updated_at: Date.now(),
       };
       await this.db.saveModule(moduleObj);
-      await this.db.saveModuleRules(id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings);
+      await this.db.saveModuleRules(id, parsed.dnsRules, parsed.mitmHosts, parsed.httpRules, parsed.generalSettings, parsed.dnsHosts || [], { httpCaptures: parsed.httpCaptures, widgets: parsed.widgets, moduleEnv: parsed.moduleEnv });
+      if (parsed.format === 'egern') {
+        try {
+          await this.publishEgernScriptsForRules(id, parsed.httpRules, true);
+        } catch (e) {
+          console.warn('[refreshModule] publishEgernScripts failed:', e);
+        }
+      }
       if (/\/scripts\/youtube\/(?:response|ump|request|key)\.js/i.test(text)) {
         try {
           await this.mirrorYouTubeScripts(true);
@@ -3049,10 +3675,21 @@ export class SurgeService {
     }
   }
 
-  /** 从模块文本里抽 #!name（不跑完整解析，巡检用） */
+  /** 从模块文本里抽 #!name 或 Egern YAML name（不跑完整解析，巡检用） */
   private extractModuleName(text: string): string | null {
     const m = /^\s*#!\s*name\s*=\s*(.+)$/m.exec(text);
-    return m ? m[1].trim().slice(0, 120) : null;
+    if (m) return m[1].trim().slice(0, 120);
+    if (isEgernModuleText(text)) {
+      const ym = /^\s*name\s*:\s*(.+)$/m.exec(text);
+      if (ym) {
+        let v = ym[1].replace(/\s+#.*$/, '').trim();
+        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+          v = v.slice(1, -1);
+        }
+        return v.slice(0, 120) || null;
+      }
+    }
+    return null;
   }
 
   /**

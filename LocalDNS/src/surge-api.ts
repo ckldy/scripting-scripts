@@ -87,7 +87,14 @@ export async function handleSurgeApiRequest(req: HttpRequest, path: string, meth
       const prefix = path.startsWith('/surge/modules/') ? '/surge/modules/' : '/api/v1/surge/modules/';
       const rawId = path.slice(prefix.length).replace(/\.sgmodule$/, '').trim();
       const modId = decodeURIComponent(rawId);
-      const cleaned = await service.getCleanedModuleContent(modId);
+      let host = '127.0.0.1:9099';
+      try {
+        const hdrs: any = req.headers || {};
+        for (const k of Object.keys(hdrs)) {
+          if (k.toLowerCase() === 'host' && hdrs[k]) { host = String(hdrs[k]); break; }
+        }
+      } catch {}
+      const cleaned = await service.getCleanedModuleContent(modId, `http://${host}`);
       if (!cleaned) {
         return textResponse('# 404 Module Not Found\n', 404, 'text/plain; charset=utf-8');
       }
@@ -239,8 +246,19 @@ export async function handleSurgeApiRequest(req: HttpRequest, path: string, meth
   if (path === '/api/v1/surge/modules' || path === '/api/v1/surge/modules/') {
     if (method === 'GET') {
       const modules = await db.getModules();
+      const extras = await db.getModuleExtrasCounts();
+      const enriched = modules.map((m) => {
+        const ex = extras[m.id] || { httpCaptureCount: 0, widgetCount: 0 };
+        return {
+          ...m,
+          httpCaptureCount: ex.httpCaptureCount,
+          hasHttpCaptures: ex.httpCaptureCount > 0,
+          widgetCount: ex.widgetCount,
+          hasWidgets: ex.widgetCount > 0,
+        };
+      });
       const checkedAt = Number(await db.getOptimizationFlag('modules_update_checked_at', '0')) || 0;
-      return jsonResponse({ success: true, modules, checked_at: checkedAt });
+      return jsonResponse({ success: true, modules: enriched, checked_at: checkedAt });
     }
     if (method === 'POST') {
       const body = parseJsonBody(req);
@@ -257,6 +275,7 @@ export async function handleSurgeApiRequest(req: HttpRequest, path: string, meth
         success: true,
         id,
         name,
+        format: parsed.format || 'surge',
         dnsRulesCount: parsed.dnsRules.length,
         mitmCount: parsed.mitmHosts.length,
         httpRulesCount: parsed.httpRules.length,
@@ -291,6 +310,16 @@ export async function handleSurgeApiRequest(req: HttpRequest, path: string, meth
     });
   }
 
+  // 3.0.5 Surge HTTP Capture 状态（对应 Egern http_captures 手动抓包）
+  if (path === '/api/v1/surge/http-capture/status' && method === 'GET') {
+    const res = await service.getSurgeHttpCaptureStatus();
+    return jsonResponse({ success: res.ok, ...res }, res.ok ? 200 : 502);
+  }
+  if (path === '/api/v1/surge/http-capture/stop' && method === 'POST') {
+    const res = await service.stopSurgeHttpCapture();
+    return jsonResponse({ success: res.ok, ...res }, res.ok ? 200 : 502);
+  }
+
   // 3.1 单个模块操作: /api/v1/surge/modules/:id (GET, DELETE)
   // 或 /api/v1/surge/modules/:id/toggle (POST)
   if (path.startsWith('/api/v1/surge/modules/')) {
@@ -311,6 +340,74 @@ export async function handleSurgeApiRequest(req: HttpRequest, path: string, meth
       const r = await service.refreshModule(modId);
       if (!r.updated) return jsonResponse({ success: false, id: modId, error: r.error }, 400);
       return jsonResponse({ success: true, id: modId, rules: r.rules, changed: r.changed, name: r.name });
+    }
+
+    // Egern http_captures 管理: GET /:id/http-captures  POST /:id/http-captures/start  POST /:id/http-captures/stop
+    if (parts.length >= 2 && parts[1] === 'http-captures') {
+      const mod = await db.getModule(modId);
+      if (!mod) return jsonResponse({ success: false, error: 'Module not found' }, 404);
+      const action = parts[2] || '';
+      if (!action && method === 'GET') {
+        const info = await service.getModuleHttpCaptureInfo(modId);
+        return jsonResponse({
+          success: true,
+          moduleId: modId,
+          includes: info.captures.includes,
+          excludes: info.captures.excludes,
+          filter: info.filter,
+        });
+      }
+      if (action === 'start' && method === 'POST') {
+        const res = await service.startSurgeHttpCapture(modId);
+        return jsonResponse({ success: res.ok, ...res }, res.ok ? 200 : 502);
+      }
+      if (action === 'stop' && method === 'POST') {
+        const res = await service.stopSurgeHttpCapture();
+        return jsonResponse({ success: res.ok, ...res }, res.ok ? 200 : 502);
+      }
+      return jsonResponse({ success: false, error: 'Method not allowed' }, 405);
+    }
+
+    // Egern widgets 管理: GET /:id/widgets  POST /:id/widgets/active
+    if (parts.length >= 2 && parts[1] === 'widgets') {
+      const mod = await db.getModule(modId);
+      if (!mod) return jsonResponse({ success: false, error: 'Module not found' }, 404);
+      const action = parts[2] || '';
+      if (!action && method === 'GET') {
+        const widgets = await db.listModuleWidgets(modId);
+        let genericNames = new Set<string>();
+        try {
+          const rows = await db.listModuleHttpRules(modId);
+          genericNames = new Set(
+            rows.filter((r) => r.rule_type === 'script' && r.sub_type === 'generic' && r.script_name).map((r) => String(r.script_name))
+          );
+        } catch {}
+        let active: any = null;
+        try {
+          const raw = await db.getOptimizationFlag('egern_active_widget', '');
+          if (raw) active = JSON.parse(raw);
+        } catch {}
+        return jsonResponse({
+          success: true,
+          moduleId: modId,
+          widgets: widgets.map((w) => ({
+            ...w,
+            scriptFound: genericNames.has(w.script_name),
+            active: Boolean(active && active.moduleId === modId && active.name === w.name),
+          })),
+        });
+      }
+      if (action === 'active' && method === 'POST') {
+        const body = parseJsonBody(req);
+        const wname = String(body.name || '').trim();
+        if (!wname) return jsonResponse({ success: false, error: 'Missing widget name' }, 400);
+        const widgets = await db.listModuleWidgets(modId);
+        if (!widgets.some((w) => w.name === wname)) return jsonResponse({ success: false, error: 'Widget not found' }, 404);
+        const active = { moduleId: modId, name: wname };
+        await db.setOptimizationFlag('egern_active_widget', JSON.stringify(active));
+        return jsonResponse({ success: true, ...active });
+      }
+      return jsonResponse({ success: false, error: 'Method not allowed' }, 405);
     }
 
     // 模块参数管理: GET /api/v1/surge/modules/:id/arguments
@@ -391,6 +488,15 @@ export async function handleSurgeApiRequest(req: HttpRequest, path: string, meth
       }
       if (method === 'DELETE') {
         await db.deleteModule(modId);
+        try {
+          const rawActive = await db.getOptimizationFlag('egern_active_widget', '');
+          if (rawActive) {
+            const parsedActive = JSON.parse(rawActive);
+            if (parsedActive && parsedActive.moduleId === modId) {
+              await db.setOptimizationFlag('egern_active_widget', '');
+            }
+          }
+        } catch {}
         await service.reloadDnsBlockCache();
         service.scheduleSurgeSync();
         return jsonResponse({ success: true, id: modId, deleted: true });
@@ -409,6 +515,7 @@ export async function handleSurgeApiRequest(req: HttpRequest, path: string, meth
       return jsonResponse({
         success: true,
         module: res.module,
+        format: res.parsed.format || 'surge',
         dnsRulesCount: res.parsed.dnsRules.length,
         mitmCount: res.parsed.mitmHosts.length,
         httpRulesCount: res.parsed.httpRules.length,

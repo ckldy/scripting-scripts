@@ -1042,6 +1042,8 @@
           '  </div>',
           '  <div style="display:flex;justify-content:flex-end;margin-top:10px;gap:6px;flex-wrap:wrap">',
           (m.hasArguments || (m.arguments_schema && m.arguments_schema.length > 0) ? '    <button type="button" class="button small primary sw-btn-params-mod" data-mod-id="' + m.id + '" data-mod-name="' + m.name + '" style="background:rgba(59,130,246,0.15);color:#3B82F6;border-color:rgba(59,130,246,0.35)">🎛 编辑参数</button>' : ''),
+          (m.hasHttpCaptures || m.httpCaptureCount > 0 ? '    <button type="button" class="button small sw-btn-httpcap-mod" data-mod-id="' + m.id + '" data-mod-name="' + m.name + '" style="background:rgba(20,184,166,0.15);color:#14B8A6;border-color:rgba(20,184,166,0.35)">🕸 HTTP 抓包</button>' : ''),
+          (m.hasWidgets || m.widgetCount > 0 ? '    <button type="button" class="button small sw-btn-widgets-mod" data-mod-id="' + m.id + '" data-mod-name="' + m.name + '" style="background:rgba(168,85,247,0.15);color:#A855F7;border-color:rgba(168,85,247,0.35)">🧩 小组件 (' + (m.widgetCount || 0) + ')</button>' : ''),
           (m.source_url ? '    <button type="button" class="button small sw-btn-refresh-mod" data-mod-id="' + m.id + '"' + refreshStyle + '>' + refreshLabel + '</button>' : ''),
           '    <button type="button" class="button small sw-btn-edit-mod" data-mod-id="' + m.id + '" data-mod-name="' + m.name + '">✏️ 查看代码</button>',
           '    <button type="button" class="button small sw-btn-del-mod" data-mod-id="' + m.id + '" style="color:#EF4444;border-color:rgba(239,68,68,0.3)">删除</button>',
@@ -1126,32 +1128,54 @@
             var desc = data.desc || '';
 
             if (schema.length === 0) {
-              alert('该模块未声明 #!arguments 参数表');
+              alert('该模块未声明 #!arguments 参数表或 env_schema');
               return;
             }
 
+            var escArg = function (v) {
+              return String(v === undefined || v === null ? '' : v)
+                .replace(/&/g, '&amp;')
+                .replace(/"/g, '&quot;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;');
+            };
             var formRows = schema.map(function (item) {
-              var currentVal = customArgs[item.key] !== undefined ? customArgs[item.key] : item.defaultValue;
-              var isSwitch = item.defaultValue === '0' || item.defaultValue === '1' || item.defaultValue === 'true' || item.defaultValue === 'false';
-              
+              var isEnvItem = item.source === 'env_schema';
+              var hasCustom = customArgs[item.key] !== undefined;
+              var currentVal = hasCustom ? customArgs[item.key] : (isEnvItem ? '' : item.defaultValue);
+              var isSwitch = !isEnvItem && (item.defaultValue === '0' || item.defaultValue === '1' || item.defaultValue === 'true' || item.defaultValue === 'false');
               var inputControl = '';
-              if (isSwitch) {
+              if (Array.isArray(item.options) && item.options.length > 0) {
+                var optHtml = ['<option value="">' + (isEnvItem ? '未设置（使用默认）' : '请选择') + '</option>'].concat(item.options.map(function (opt) {
+                  var selected = String(currentVal) === String(opt) ? ' selected' : '';
+                  return '<option value="' + escArg(opt) + '"' + selected + '>' + escArg(opt) + '</option>';
+                })).join('');
+                inputControl = '<select class="sw-input sw-arg-input" data-key="' + escArg(item.key) + '" data-env="' + (isEnvItem ? '1' : '0') + '" style="font-size:13px;padding:6px 10px;text-align:right;width:200px">' + optHtml + '</select>';
+              } else if (isSwitch) {
                 var isChecked = currentVal === '1' || currentVal === 'true';
                 inputControl = [
                   '<label style="position:relative;display:inline-block;width:44px;height:24px;cursor:pointer">',
-                  '  <input type="checkbox" class="sw-arg-input sw-arg-switch" data-key="' + item.key + '" ' + (isChecked ? 'checked' : '') + ' style="opacity:0;width:0;height:0" />',
+                  '  <input type="checkbox" class="sw-arg-input sw-arg-switch" data-key="' + escArg(item.key) + '" ' + (isChecked ? 'checked' : '') + ' style="opacity:0;width:0;height:0" />',
                   '  <span style="position:absolute;inset:0;background:' + (isChecked ? '#10B981' : 'rgba(148,163,184,0.3)') + ';border-radius:24px;transition:0.2s">',
                   '    <span style="position:absolute;left:' + (isChecked ? '22px' : '2px') + ';top:2px;width:20px;height:20px;background:#fff;border-radius:50%;transition:0.2s;box-shadow:0 1px 3px rgba(0,0,0,0.3)"></span>',
                   '  </span>',
                   '</label>'
                 ].join('');
+              } else if (isEnvItem) {
+                inputControl = '<input type="text" class="sw-input sw-arg-input" data-key="' + escArg(item.key) + '" data-env="1" value="' + escArg(currentVal) + '" placeholder="默认: ' + escArg(item.defaultValue || '空') + '（未填写不写入 env）" style="font-size:13px;padding:6px 10px;text-align:right;width:200px" />';
               } else {
-                inputControl = '<input type="text" class="sw-input sw-arg-input" data-key="' + item.key + '" value="' + (currentVal || '') + '" placeholder="默认: ' + (item.defaultValue || '空') + '" style="font-size:13px;padding:6px 10px;text-align:right;width:200px" />';
+                inputControl = '<input type="text" class="sw-input sw-arg-input" data-key="' + escArg(item.key) + '" value="' + escArg(currentVal) + '" placeholder="默认: ' + escArg(item.defaultValue || '空') + '" style="font-size:13px;padding:6px 10px;text-align:right;width:200px" />';
               }
+              var labelHtml = item.label
+                ? escArg(item.label) + ' <span style="opacity:0.55;font-weight:400">(' + escArg(item.key) + ')</span>'
+                : escArg(item.key);
+              var descHtml = item.description
+                ? '<div style="font-size:11px;opacity:0.6;margin-top:2px;max-width:360px">' + escArg(item.description) + '</div>'
+                : '';
 
               return [
-                '<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-bottom:1px solid rgba(148,163,184,0.12);background:rgba(255,255,255,0.02)">',
-                '  <div style="font-weight:500;font-size:13px">' + item.key + '</div>',
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid rgba(148,163,184,0.12);background:rgba(255,255,255,0.02)">',
+                '  <div style="font-weight:500;font-size:13px"><div>' + labelHtml + '</div>' + descHtml + '</div>',
                 '  <div>' + inputControl + '</div>',
                 '</div>'
               ].join('');
@@ -1185,13 +1209,17 @@
               qq('.sw-arg-input').forEach(function (input) {
                 var k = input.dataset.key;
                 if (!k) return;
+                var origItem = schema.find(function (s) { return s.key === k; });
+                var isEnvItem = origItem && origItem.source === 'env_schema';
                 if (input.classList.contains('sw-arg-switch')) {
-                  var origItem = schema.find(function (s) { return s.key === k; });
                   if (origItem && (origItem.defaultValue === 'true' || origItem.defaultValue === 'false')) {
                     newArgs[k] = input.checked ? 'true' : 'false';
                   } else {
                     newArgs[k] = input.checked ? '1' : '0';
                   }
+                } else if (isEnvItem) {
+                  var envVal = (input.value || '').trim();
+                  if (envVal !== '') newArgs[k] = envVal;
                 } else {
                   newArgs[k] = input.value.trim();
                 }
@@ -1244,6 +1272,100 @@
             }
           } catch (e) {
             alert('打开参数面板异常: ' + e.message);
+          }
+        };
+      });
+
+      // 删除事件
+      qq('.sw-btn-httpcap-mod', container).forEach(function (btn) {
+        btn.onclick = async function () {
+          var id = btn.dataset.modId;
+          var name = btn.dataset.modName;
+          try {
+            var res = await fetch('/api/v1/surge/modules/' + encodeURIComponent(id) + '/http-captures');
+            var data = await res.json();
+            if (!data.success) { alert('获取抓包配置失败: ' + (data.error || '')); return; }
+            var st = null;
+            try { var sr = await fetch('/api/v1/surge/http-capture/status'); st = await sr.json(); } catch (e) {}
+            var esc = function (s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); };
+            var inc = (data.includes || []).map(function (x) { return '<code>' + esc(x) + '</code>'; }).join(', ') || '（无）';
+            var exc = (data.excludes || []).map(function (x) { return '<code>' + esc(x) + '</code>'; }).join(', ') || '（无）';
+            var kw = data.filter && data.filter.keywords ? esc(data.filter.keywords.join(', ')) : '';
+            var statusTxt = st && st.ok ? (st.enabled ? '<span style="color:#10B981">已开启</span>' : '未开启') : '不可用/未连接 Surge';
+            var html = [
+              '<div style="font-size:12px;line-height:1.7">',
+              '  <div><b>Includes（glob）：</b>' + inc + '</div>',
+              '  <div><b>Excludes（glob）：</b>' + exc + '</div>',
+              '  <div style="opacity:0.75;margin-top:6px">Surge 过滤器（on-disk / pattern）：<br/><code style="word-break:break-all">' + kw + '</code></div>',
+              '  <div style="opacity:0.75;margin-top:6px">当前 Surge HTTP Capture：' + statusTxt + '</div>',
+              '  <div style="margin-top:10px;padding:8px;border-radius:6px;background:rgba(245,158,11,0.12);color:#B45309">开启抓包会断开现有连接并降低处理性能；HTTPS 需 Surge MITM 与受信任 CA。仅调试时手动开启，完成后请停止。</div>',
+              '  <div style="margin-top:12px;display:flex;gap:8px;justify-content:flex-start">',
+              '    <button type="button" class="button small primary" id="sw-btn-hc-start">▶ 开始抓包</button>',
+              '    <button type="button" class="button small" id="sw-btn-hc-stop">⏹ 停止抓包</button>',
+              '  </div>',
+              '</div>'
+            ].join('');
+            openModal('Egern HTTP 抓包 · ' + name, html, async function () { return true; }, '关闭');
+            var bStart = q('#sw-btn-hc-start');
+            if (bStart) bStart.onclick = async function () {
+              bStart.disabled = true;
+              try {
+                var r = await fetch('/api/v1/surge/modules/' + encodeURIComponent(id) + '/http-captures/start', { method: 'POST' });
+                var d = await r.json();
+                if (d.success) toast('抓包已开启', '已应用过滤器并开启 Surge HTTP Capture');
+                else alert('开启抓包失败: ' + (d.error || '未知错误'));
+              } finally { bStart.disabled = false; }
+            };
+            var bStop = q('#sw-btn-hc-stop');
+            if (bStop) bStop.onclick = async function () {
+              bStop.disabled = true;
+              try {
+                var r = await fetch('/api/v1/surge/modules/' + encodeURIComponent(id) + '/http-captures/stop', { method: 'POST' });
+                var d = await r.json();
+                if (d.success) toast('抓包已停止', 'Surge HTTP Capture 已关闭');
+                else alert('停止抓包失败: ' + (d.error || '未知错误'));
+              } finally { bStop.disabled = false; }
+            };
+          } catch (e) {
+            alert('打开抓包面板异常: ' + e.message);
+          }
+        };
+      });
+
+      // Egern widgets 弹窗
+      qq('.sw-btn-widgets-mod', container).forEach(function (btn) {
+        btn.onclick = async function () {
+          var id = btn.dataset.modId;
+          var name = btn.dataset.modName;
+          try {
+            var res = await fetch('/api/v1/surge/modules/' + encodeURIComponent(id) + '/widgets');
+            var data = await res.json();
+            if (!data.success) { alert('获取小组件失败: ' + (data.error || '')); return; }
+            var ws = data.widgets || [];
+            var esc = function (s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); };
+            var rows = ws.map(function (w) {
+              return '<div style="padding:8px 10px;border-bottom:1px solid rgba(148,163,184,0.12);display:flex;justify-content:space-between;align-items:center;gap:8px">' +
+                '<div><div style="font-weight:600">' + esc(w.name) + (w.active ? ' <span style="color:#10B981;font-size:11px">当前</span>' : '') + '</div>' +
+                '<div style="font-size:11px;opacity:0.65">脚本: ' + esc(w.script_name) + (w.scriptFound ? '' : ' <span style="color:#EF4444">（未找到 generic 脚本）</span>') + '</div></div>' +
+                '<button type="button" class="button small sw-btn-set-active-widget" data-widget-name="' + esc(w.name) + '" ' + (w.scriptFound ? '' : 'disabled') + '>设为当前</button></div>';
+            }).join('');
+            var html = '<div style="font-size:12px;line-height:1.6"><div style="opacity:0.75;margin-bottom:8px">在系统主屏幕添加「LocalDNS」小组件即可渲染当前选中的 Egern 小组件（由 LocalDNS 本地服务实时生成，服务未启动时使用最近快照）。</div><div style="border:1px solid rgba(148,163,184,0.2);border-radius:8px;overflow:hidden">' + (rows || '<div style="padding:10px;opacity:0.6">该模块未声明 widgets</div>') + '</div></div>';
+            openModal('Egern 小组件 · ' + name, html, async function () { return true; }, '关闭');
+            qq('.sw-btn-set-active-widget').forEach(function (wb) {
+              wb.onclick = async function () {
+                var wname = wb.dataset.widgetName;
+                var r = await fetch('/api/v1/surge/modules/' + encodeURIComponent(id) + '/widgets/active', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ name: wname })
+                });
+                var d = await r.json();
+                if (d.success) { toast('已设为当前小组件', wname); closeModal(); loadModules(); }
+                else alert('设置失败: ' + (d.error || '未知错误'));
+              };
+            });
+          } catch (e) {
+            alert('打开小组件面板异常: ' + e.message);
           }
         };
       });
@@ -2535,13 +2657,13 @@
       btnImportRemoteMod.onclick = function () {
         var html = [
           '<div style="margin-bottom:12px">',
-          '  <label>远程 .sgmodule 链接 (URL)</label>',
-          '  <input type="url" id="sw-import-mod-url" class="sw-input" placeholder="https://raw.githubusercontent.com/.../app.sgmodule" />',
-          '  <p style="font-size:11px;margin:4px 0 0">支持 GitHub raw、jsDelivr 或任意公开 HTTP(S) 模块直链，自动国内镜像加速。</p>',
+          '  <label>远程模块链接 (Surge .sgmodule / Egern .yaml)</label>',
+          '  <input type="url" id="sw-import-mod-url" class="sw-input" placeholder="https://raw.githubusercontent.com/.../app.sgmodule 或 https://.../module.yaml" />',
+          '  <p style="font-size:11px;margin:4px 0 0">支持 GitHub raw、jsDelivr 或任意公开 HTTP(S) 模块直链，自动识别 Surge 与 Egern YAML 模块，自动国内镜像加速。</p>',
           '</div>',
           '<div style="margin-bottom:12px">',
           '  <label>自定义模块名称 (选填)</label>',
-          '  <input type="text" id="sw-import-mod-name" class="sw-input" placeholder="留空则自动从模块 #!name= 读取" />',
+          '  <input type="text" id="sw-import-mod-name" class="sw-input" placeholder="留空则自动从模块 #!name= 或 Egern name 读取" />',
           '</div>',
           '<div>',
           '  <label>模块分类</label>',
@@ -2554,7 +2676,7 @@
           '</div>'
         ].join('');
 
-        openModal('🌐 导入远程 Surge 模块', html, async function () {
+        openModal('🌐 导入远程模块 (Surge / Egern)', html, async function () {
           var url = q('#sw-import-mod-url').value.trim();
           if (!url) { alert('请输入远程模块 URL'); return false; }
           var name = q('#sw-import-mod-name').value.trim();
@@ -2569,7 +2691,7 @@
             });
             var data = await res.json();
             if (data.success) {
-              toast('远程模块导入成功', '已下沉 ' + data.dnsRulesCount + ' 域名拦截并提纯七层');
+              toast('远程模块导入成功', (data.format === 'egern' ? 'Egern 模块已转换：' : '') + '已下沉 ' + data.dnsRulesCount + ' 域名拦截并提纯七层');
               loadModules();
               return true;
             } else {
@@ -2594,8 +2716,8 @@
           '  <input type="text" id="sw-raw-mod-name" class="sw-input" placeholder="例如：知乎去推荐流" />',
           '</div>',
           '<div>',
-          '  <label>.sgmodule 原始文本</label>',
-          '  <textarea id="sw-raw-mod-content" class="sw-textarea" rows="12" placeholder="请粘贴完整的 .sgmodule 文本内容" spellcheck="false"></textarea>',
+          '  <label>模块原始文本（.sgmodule / Egern .yaml）</label>',
+          '  <textarea id="sw-raw-mod-content" class="sw-textarea" rows="12" placeholder="请粘贴完整的 .sgmodule 或 Egern YAML 模块内容" spellcheck="false"></textarea>',
           '</div>'
         ].join('');
 
@@ -2611,7 +2733,7 @@
           });
           var data = await res.json();
           if (data.success) {
-            toast('模块导入成功', '提取 ' + data.dnsRulesCount + ' 条域名并入库');
+            toast('模块导入成功', (data.format === 'egern' ? 'Egern 模块已转换：' : '') + '提取 ' + data.dnsRulesCount + ' 条域名并入库');
             loadModules();
             return true;
           } else {

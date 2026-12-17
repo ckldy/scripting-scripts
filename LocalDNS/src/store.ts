@@ -48,15 +48,12 @@ export class Store {
         { tag: 'dnspod_doh', protocol: 'https', addr: 'https://doh.pub/dns-query', enabled: true },
       ],
       foreign: [
-        { tag: 'cloudflare_ip', protocol: 'https', addr: 'https://1.1.1.1/dns-query', enabled: true },
-        { tag: 'google_doh', protocol: 'https', addr: 'https://8.8.4.4/dns-query', enabled: true },
-        { tag: 'cloudflare_ip2', protocol: 'https', addr: 'https://1.0.0.1/dns-query', enabled: true },
+        { tag: 'cloudflare_doh', protocol: 'https', addr: 'https://cloudflare-dns.com/dns-query', enabled: true },
+        { tag: 'quad9_doh', protocol: 'https', addr: 'https://dns.quad9.net/dns-query', enabled: true },
       ],
       foreign_ecs: [
         { tag: 'cloudflare_ecs', protocol: 'https', addr: 'https://cloudflare-dns.com/dns-query', enabled: true },
         { tag: 'quad9_doh', protocol: 'https', addr: 'https://dns.quad9.net/dns-query', enabled: true },
-        { tag: 'quad9_ip', protocol: 'https', addr: 'https://9.9.9.9/dns-query', enabled: true },
-        { tag: 'google_ip', protocol: 'https', addr: 'https://8.8.8.8/dns-query', enabled: true },
       ],
       proxy: [
         { tag: 'google_proxy', protocol: 'https', addr: 'https://dns.google/dns-query', enabled: false },
@@ -188,8 +185,14 @@ export class Store {
     // Auto-migration: Ensure native IP DoH endpoints (223.5.5.5) are present in domestic upstreams
     // to provide zero-domain-dependency instant bootstrapping and 130ms resolution out of the box.
     let upstreamsChanged = false;
-    if (!this.upstreamConfig.domestic) {
+    if (!Array.isArray(this.upstreamConfig.domestic)) {
       this.upstreamConfig.domestic = [];
+    }
+    if (!Array.isArray(this.upstreamConfig.foreign)) {
+      this.upstreamConfig.foreign = [];
+    }
+    if (!Array.isArray(this.upstreamConfig.foreign_ecs)) {
+      this.upstreamConfig.foreign_ecs = [];
     }
     const hasDomesticIp = this.upstreamConfig.domestic.some(n => n.addr.includes('223.5.5.5'));
     if (!hasDomesticIp) {
@@ -201,54 +204,60 @@ export class Store {
       });
       upstreamsChanged = true;
     }
-    if (this.upstreamConfig.foreign && !this.upstreamConfig.foreign.some(n => n.addr.includes('1.1.1.1'))) {
-      this.upstreamConfig.foreign.unshift({
-        tag: 'cloudflare_ip',
-        protocol: 'https',
-        addr: 'https://1.1.1.1/dns-query',
-        enabled: true,
-      });
-      upstreamsChanged = true;
-    }
-    if (!Array.isArray(this.upstreamConfig.foreign)) {
-      this.upstreamConfig.foreign = [];
-    }
-    if (!Array.isArray(this.upstreamConfig.foreign_ecs)) {
-      this.upstreamConfig.foreign_ecs = [];
-    }
-    // google_doh 改为 IP 型 8.8.4.4：避免 dns.google 被 Surge 模块/上游规则误拦导致节点永久死号
-    const googleDohNode = this.upstreamConfig.foreign.find(n => n.tag === 'google_doh');
-    if (googleDohNode && String(googleDohNode.addr || '').toLowerCase().includes('dns.google')) {
-      googleDohNode.addr = 'https://8.8.4.4/dns-query';
-      upstreamsChanged = true;
-    }
-    // IP 型境外备用上游：不依赖域名解析，规避 DNS 自举链路上的单点故障
-    if (!this.upstreamConfig.foreign.some(n => String(n?.addr || '').includes('1.0.0.1'))) {
-      this.upstreamConfig.foreign.push({
-        tag: 'cloudflare_ip2',
-        protocol: 'https',
-        addr: 'https://1.0.0.1/dns-query',
-        enabled: true,
-      });
-      upstreamsChanged = true;
-    }
-    if (!this.upstreamConfig.foreign_ecs.some(n => String(n?.addr || '').includes('9.9.9.9'))) {
-      this.upstreamConfig.foreign_ecs.push({
-        tag: 'quad9_ip',
-        protocol: 'https',
-        addr: 'https://9.9.9.9/dns-query',
-        enabled: true,
-      });
-      upstreamsChanged = true;
-    }
-    if (!this.upstreamConfig.foreign_ecs.some(n => String(n?.addr || '').includes('8.8.8.8'))) {
-      this.upstreamConfig.foreign_ecs.push({
-        tag: 'google_ip',
-        protocol: 'https',
-        addr: 'https://8.8.8.8/dns-query',
-        enabled: true,
-      });
-      upstreamsChanged = true;
+
+    // 境外上游改用域名型 DoH（幂等迁移）：
+    // 当前网络屏蔽 1.1.1.1 / 1.0.0.1 / 8.8.8.8 / 8.8.4.4 / 9.9.9.9 等 IP 型 DoH（直连超时），
+    // 而 cloudflare-dns.com / dns.quad9.net 域名型 DoH 可用（bootstrap 已修正为真实 CDN IP）。
+    // 只迁移历史默认 IP 型节点（按 tag + IP 字面量判定），用户自定义节点原样保留。
+    const IP_DOH_HOST_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+    const hostOfAddr = (addr: string): string => {
+      const s = String(addr || '').trim().toLowerCase();
+      if (!s) return '';
+      try {
+        const u = new URL(s.includes('://') ? s : `https://${s}`);
+        return u.hostname.replace(/^\[|\]$/g, '');
+      } catch {
+        return s.replace(/^[a-z0-9]+:\/\//, '').split('\/')[0].split(':')[0];
+      }
+    };
+    const DEFAULT_IP_DOH_TAGS = new Set(['cloudflare_ip', 'cloudflare_ip2', 'google_doh', 'quad9_ip', 'google_ip']);
+    const HOSTNAME_DEFAULTS: Record<'foreign' | 'foreign_ecs', Array<{ tag: string; protocol: string; addr: string; enabled: boolean }>> = {
+      foreign: [
+        { tag: 'cloudflare_doh', protocol: 'https', addr: 'https://cloudflare-dns.com/dns-query', enabled: true },
+        { tag: 'quad9_doh', protocol: 'https', addr: 'https://dns.quad9.net/dns-query', enabled: true },
+      ],
+      foreign_ecs: [
+        { tag: 'cloudflare_ecs', protocol: 'https', addr: 'https://cloudflare-dns.com/dns-query', enabled: true },
+        { tag: 'quad9_doh', protocol: 'https', addr: 'https://dns.quad9.net/dns-query', enabled: true },
+      ],
+    };
+    for (const group of ['foreign', 'foreign_ecs'] as const) {
+      const before = this.upstreamConfig[group];
+      const kept: any[] = [];
+      for (const n of before) {
+        if (!n) continue;
+        const host = hostOfAddr(n.addr);
+        const isIpLiteral = IP_DOH_HOST_RE.test(host) || host.includes(':');
+        if (DEFAULT_IP_DOH_TAGS.has(String(n.tag || '')) && isIpLiteral) continue;
+        const key = String(n.addr || '').trim().toLowerCase();
+        if (key && kept.some(k => String(k.addr || '').trim().toLowerCase() === key)) continue;
+        kept.push(n);
+      }
+      for (const def of HOSTNAME_DEFAULTS[group]) {
+        const defHost = hostOfAddr(def.addr);
+        if (kept.some(n => hostOfAddr(n.addr) === defHost)) continue;
+        const sameTag = kept.find(n => n.tag === def.tag);
+        if (sameTag) {
+          sameTag.addr = def.addr;
+          sameTag.protocol = def.protocol;
+        } else {
+          kept.push({ ...def });
+        }
+      }
+      if (JSON.stringify(kept) !== JSON.stringify(before)) {
+        this.upstreamConfig[group] = kept;
+        upstreamsChanged = true;
+      }
     }
     // 确保 proxy 上游节点默认处于禁用状态，避免被动走代理产生高延迟
     if (this.upstreamConfig.proxy) {

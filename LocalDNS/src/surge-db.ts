@@ -11,6 +11,36 @@ import { isOverbroadRejectRule } from './rule-guard';
 export interface ModuleArgumentItem {
   key: string;
   defaultValue: string;
+  /** 参数展示名称（Egern env_schema.name） */
+  label?: string;
+  /** 参数说明（Egern env_schema.description） */
+  description?: string;
+  /** 可选值列表（Egern env_schema.options），非空时前端渲染为下拉选择 */
+  options?: string[];
+  /** 来源：compat_arguments 模板参数 / env_schema 环境变量 */
+  source?: 'compat' | 'env_schema';
+}
+
+export interface DnsHostMapping {
+  pattern: string;
+  values: string[];
+}
+
+export interface HttpCaptureConfig {
+  includes: string[];
+  excludes: string[];
+}
+
+export interface EgernWidgetDef {
+  name: string;
+  script_name: string;
+  env: Record<string, string>;
+}
+
+export interface ModuleRuleExtras {
+  httpCaptures?: HttpCaptureConfig;
+  widgets?: EgernWidgetDef[];
+  moduleEnv?: Record<string, string>;
 }
 
 export interface AppModule {
@@ -23,6 +53,8 @@ export interface AppModule {
   arguments_schema?: ModuleArgumentItem[];
   arguments_desc?: string | null;
   custom_arguments?: Record<string, string>;
+  /** Egern 模块级 env（模块文件 doc.env），供转换/小组件优先级合并 */
+  module_env?: Record<string, string>;
   /** 本地正文的规整哈希，用于与上游对比 */
   content_hash?: string | null;
   /** 最近一次巡检抓到的上游哈希 */
@@ -121,6 +153,10 @@ export interface HttpRule {
   engine?: string;
   argument?: string;
   timeout?: number;
+  /** Egern 来源脚本标记（值为 'egern'），编译 Hub 时需走本地转换脚本 */
+  script_format?: string | null;
+  /** Egern 转换脚本已发布的本地相对路径（web/scripts 下，按内容哈希命名） */
+  script_published_path?: string | null;
   enabled: boolean;
 }
 
@@ -271,6 +307,12 @@ export class SurgeDatabase {
           await this.db.execute('ALTER TABLE module_http_rules ADD COLUMN script_name TEXT;');
         } catch {}
         try {
+          await this.db.execute('ALTER TABLE module_http_rules ADD COLUMN script_format TEXT;');
+        } catch {}
+        try {
+          await this.db.execute('ALTER TABLE module_http_rules ADD COLUMN script_published_path TEXT;');
+        } catch {}
+        try {
           await this.db.execute('ALTER TABLE diversion_rules ADD COLUMN source_url TEXT;');
         } catch {}
         try {
@@ -281,6 +323,9 @@ export class SurgeDatabase {
         } catch {}
         try {
           await this.db.execute('ALTER TABLE app_modules ADD COLUMN custom_arguments TEXT;');
+        } catch {}
+        try {
+          await this.db.execute('ALTER TABLE app_modules ADD COLUMN module_env TEXT;');
         } catch {}
         try {
           await this.db.execute('ALTER TABLE app_modules ADD COLUMN content_hash TEXT;');
@@ -385,6 +430,40 @@ export class SurgeDatabase {
         value TEXT NOT NULL,
         FOREIGN KEY(module_id) REFERENCES app_modules(id) ON DELETE CASCADE
       );
+
+      CREATE TABLE IF NOT EXISTS module_dns_hosts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        module_id TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        values_json TEXT NOT NULL,
+        ord INTEGER DEFAULT 0,
+        enabled INTEGER DEFAULT 1,
+        FOREIGN KEY(module_id) REFERENCES app_modules(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_mod_dns_hosts ON module_dns_hosts(module_id, ord);
+
+      CREATE TABLE IF NOT EXISTS module_http_captures (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        module_id TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        ord INTEGER DEFAULT 0,
+        enabled INTEGER DEFAULT 1,
+        FOREIGN KEY(module_id) REFERENCES app_modules(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_mod_http_captures ON module_http_captures(module_id, ord);
+
+      CREATE TABLE IF NOT EXISTS module_widgets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        module_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        script_name TEXT NOT NULL,
+        env_json TEXT,
+        ord INTEGER DEFAULT 0,
+        enabled INTEGER DEFAULT 1,
+        FOREIGN KEY(module_id) REFERENCES app_modules(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_mod_widgets ON module_widgets(module_id, ord);
 
       CREATE TABLE IF NOT EXISTS diversion_groups (
         id TEXT PRIMARY KEY,
@@ -1187,11 +1266,15 @@ export class SurgeDatabase {
     return rows.map((r: any) => {
       let schema: ModuleArgumentItem[] | undefined;
       let customArgs: Record<string, string> | undefined;
+      let moduleEnv: Record<string, string> | undefined;
       try {
         if (r.arguments_schema) schema = JSON.parse(r.arguments_schema);
       } catch {}
       try {
         if (r.custom_arguments) customArgs = JSON.parse(r.custom_arguments);
+      } catch {}
+      try {
+        if (r.module_env) moduleEnv = JSON.parse(r.module_env);
       } catch {}
 
       return {
@@ -1204,6 +1287,7 @@ export class SurgeDatabase {
         arguments_schema: schema,
         arguments_desc: r.arguments_desc,
         custom_arguments: customArgs,
+        module_env: moduleEnv,
         content_hash: r.content_hash || null,
         remote_hash: r.remote_hash || null,
         remote_checked_at: r.remote_checked_at || null,
@@ -1221,11 +1305,15 @@ export class SurgeDatabase {
     if (!r) return null;
     let schema: ModuleArgumentItem[] | undefined;
     let customArgs: Record<string, string> | undefined;
+    let moduleEnv: Record<string, string> | undefined;
     try {
       if (r.arguments_schema) schema = JSON.parse(r.arguments_schema);
     } catch {}
     try {
       if (r.custom_arguments) customArgs = JSON.parse(r.custom_arguments);
+    } catch {}
+    try {
+      if (r.module_env) moduleEnv = JSON.parse(r.module_env);
     } catch {}
 
     return {
@@ -1238,6 +1326,7 @@ export class SurgeDatabase {
       arguments_schema: schema,
       arguments_desc: r.arguments_desc,
       custom_arguments: customArgs,
+      module_env: moduleEnv,
       content_hash: r.content_hash || null,
       remote_hash: r.remote_hash || null,
       remote_checked_at: r.remote_checked_at || null,
@@ -1324,7 +1413,9 @@ export class SurgeDatabase {
     dnsRules: DnsRule[],
     mitmHosts: string[],
     httpRules: HttpRule[],
-    generalSettings: GeneralSetting[]
+    generalSettings: GeneralSetting[],
+    dnsHosts: DnsHostMapping[] = [],
+    extras?: ModuleRuleExtras
   ): Promise<void> {
     await this.init();
     await this.markCanonicalDirty();
@@ -1336,6 +1427,9 @@ export class SurgeDatabase {
       { sql: 'DELETE FROM module_mitm_hosts WHERE module_id = ?', args: [moduleId] },
       { sql: 'DELETE FROM module_http_rules WHERE module_id = ?', args: [moduleId] },
       { sql: 'DELETE FROM module_general_settings WHERE module_id = ?', args: [moduleId] },
+      { sql: 'DELETE FROM module_dns_hosts WHERE module_id = ?', args: [moduleId] },
+      { sql: 'DELETE FROM module_http_captures WHERE module_id = ?', args: [moduleId] },
+      { sql: 'DELETE FROM module_widgets WHERE module_id = ?', args: [moduleId] },
     ];
 
     for (const r of dnsRules) {
@@ -1355,8 +1449,8 @@ export class SurgeDatabase {
     }
     for (const hr of httpRules) {
       steps.push({
-        sql: `INSERT INTO module_http_rules (module_id, rule_type, sub_type, pattern, target, script_name, requires_body, max_size, binary_body, engine, argument, timeout, enabled)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        sql: `INSERT INTO module_http_rules (module_id, rule_type, sub_type, pattern, target, script_name, requires_body, max_size, binary_body, engine, argument, timeout, script_format, enabled)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [
           moduleId,
           hr.rule_type,
@@ -1370,6 +1464,7 @@ export class SurgeDatabase {
           hr.engine || null,
           hr.argument || null,
           hr.timeout !== undefined ? hr.timeout : null,
+          hr.script_format || null,
           hr.enabled !== false ? 1 : 0,
         ],
       });
@@ -1379,6 +1474,55 @@ export class SurgeDatabase {
         sql: 'INSERT INTO module_general_settings (module_id, key, operator, value) VALUES (?, ?, ?, ?)',
         args: [moduleId, gs.key, gs.operator || '=', gs.value],
       });
+    }
+    for (let i = 0; i < dnsHosts.length; i++) {
+      const dh = dnsHosts[i];
+      const pattern = (dh.pattern || '').trim();
+      const values = Array.isArray(dh.values) ? dh.values.map((v) => String(v).trim()).filter(Boolean) : [];
+      if (!pattern || values.length === 0) continue;
+      steps.push({
+        sql: 'INSERT INTO module_dns_hosts (module_id, pattern, values_json, ord, enabled) VALUES (?, ?, ?, ?, 1)',
+        args: [moduleId, pattern, JSON.stringify(values), i],
+      });
+    }
+    if (extras) {
+      const captures = extras.httpCaptures;
+      if (captures) {
+        let ord = 0;
+        for (const p of captures.includes || []) {
+          const pat = String(p || '').trim();
+          if (!pat) continue;
+          steps.push({
+            sql: 'INSERT INTO module_http_captures (module_id, pattern, kind, ord, enabled) VALUES (?, ?, ?, ?, 1)',
+            args: [moduleId, pat, 'include', ord++],
+          });
+        }
+        for (const p of captures.excludes || []) {
+          const pat = String(p || '').trim();
+          if (!pat) continue;
+          steps.push({
+            sql: 'INSERT INTO module_http_captures (module_id, pattern, kind, ord, enabled) VALUES (?, ?, ?, ?, 1)',
+            args: [moduleId, pat, 'exclude', ord++],
+          });
+        }
+      }
+      const widgets = extras.widgets || [];
+      for (let i = 0; i < widgets.length; i++) {
+        const w = widgets[i];
+        const wname = String(w.name || '').trim();
+        if (!wname) continue;
+        const scriptName = String(w.script_name || wname).trim() || wname;
+        steps.push({
+          sql: 'INSERT INTO module_widgets (module_id, name, script_name, env_json, ord, enabled) VALUES (?, ?, ?, ?, ?, 1)',
+          args: [moduleId, wname, scriptName, JSON.stringify(w.env || {}), i],
+        });
+      }
+      if (extras.moduleEnv !== undefined) {
+        steps.push({
+          sql: 'UPDATE app_modules SET module_env = ? WHERE id = ?',
+          args: [JSON.stringify(extras.moduleEnv || {}), moduleId],
+        });
+      }
     }
 
     const useTx = (await this.getOptimizationFlag('opt.db_tx', '0')) === '1';
@@ -1550,7 +1694,26 @@ export class SurgeDatabase {
       WHERE a.enabled = 1 AND r.enabled = 1
       ORDER BY r.id ASC
     `);
-    return rows.map((r: any) => ({
+    return rows.map((r: any) => this.mapHttpRuleRow(r));
+  }
+
+  /** 列出某模块下全部 HTTP 规则（含禁用，供 Egern 脚本发布回写路径使用） */
+  public async listModuleHttpRules(moduleId: string): Promise<HttpRule[]> {
+    await this.init();
+    const rows = await this.getDb().fetchAll<any>(
+      'SELECT r.* FROM module_http_rules r WHERE r.module_id = ? ORDER BY r.id ASC',
+      [moduleId]
+    );
+    return rows.map((r: any) => this.mapHttpRuleRow(r));
+  }
+
+  /** 回写 Egern 转换脚本的发布路径（不改其它列，避免重写规则） */
+  public async setModuleHttpRulePublishedPath(ruleId: number, relPath: string | null): Promise<void> {
+    await this.getDb().execute('UPDATE module_http_rules SET script_published_path = ? WHERE id = ?', [relPath, ruleId]);
+  }
+
+  private mapHttpRuleRow(r: any): HttpRule {
+    return {
       id: r.id,
       module_id: r.module_id,
       rule_type: r.rule_type,
@@ -1564,8 +1727,10 @@ export class SurgeDatabase {
       engine: r.engine || undefined,
       argument: r.argument || undefined,
       timeout: r.timeout !== null && r.timeout !== undefined ? Number(r.timeout) : undefined,
+      script_format: r.script_format || undefined,
+      script_published_path: r.script_published_path || undefined,
       enabled: Boolean(r.enabled),
-    }));
+    };
   }
 
   public async getActiveGeneralSettings(): Promise<GeneralSetting[]> {
@@ -1610,6 +1775,164 @@ export class SurgeDatabase {
       action: r.action,
       enabled: Boolean(r.enabled),
     }));
+  }
+
+  /** 活跃模块的 Egern dns.hosts 映射（按模块创建顺序 + 模块内声明顺序） */
+  public async getActiveDnsHosts(): Promise<Array<{ module_id: string; pattern: string; values: string[]; ord: number }>> {
+    await this.init();
+    const rows = await this.getDb().fetchAll<any>(`
+      SELECT h.module_id, h.pattern, h.values_json, h.ord
+      FROM module_dns_hosts h
+      JOIN app_modules a ON h.module_id = a.id
+      WHERE a.enabled = 1 AND h.enabled = 1
+      ORDER BY a.rowid ASC, h.ord ASC, h.id ASC
+    `);
+    const out: Array<{ module_id: string; pattern: string; values: string[]; ord: number }> = [];
+    for (const r of rows) {
+      let values: string[] = [];
+      try {
+        const parsed = JSON.parse(r.values_json);
+        if (Array.isArray(parsed)) values = parsed.map((v: any) => String(v));
+      } catch {}
+      if (!r.pattern || values.length === 0) continue;
+      out.push({ module_id: r.module_id, pattern: String(r.pattern), values, ord: Number(r.ord || 0) });
+    }
+    return out;
+  }
+
+  /** 读取单个模块的 http_captures 配置 */
+  public async getModuleHttpCaptures(moduleId: string): Promise<HttpCaptureConfig> {
+    await this.init();
+    const rows = await this.getDb().fetchAll<any>(
+      'SELECT pattern, kind FROM module_http_captures WHERE module_id = ? AND enabled = 1 ORDER BY ord ASC, id ASC',
+      [moduleId]
+    );
+    const includes: string[] = [];
+    const excludes: string[] = [];
+    for (const r of rows) {
+      const p = String(r.pattern || '').trim();
+      if (!p) continue;
+      if (String(r.kind) === 'exclude') excludes.push(p);
+      else includes.push(p);
+    }
+    return { includes, excludes };
+  }
+
+  /** 激活模块的 http_captures（按模块顺序） */
+  public async getActiveHttpCaptures(): Promise<Array<{ module_id: string; config: HttpCaptureConfig }>> {
+    await this.init();
+    const rows = await this.getDb().fetchAll<any>(`
+      SELECT c.module_id, c.pattern, c.kind
+      FROM module_http_captures c
+      JOIN app_modules a ON c.module_id = a.id
+      WHERE a.enabled = 1 AND c.enabled = 1
+      ORDER BY a.rowid ASC, c.ord ASC, c.id ASC
+    `);
+    const map = new Map<string, HttpCaptureConfig>();
+    const order: string[] = [];
+    for (const r of rows) {
+      const id = String(r.module_id);
+      if (!map.has(id)) {
+        map.set(id, { includes: [], excludes: [] });
+        order.push(id);
+      }
+      const p = String(r.pattern || '').trim();
+      if (!p) continue;
+      const cfg = map.get(id)!;
+      if (String(r.kind) === 'exclude') cfg.excludes.push(p);
+      else cfg.includes.push(p);
+    }
+    return order.map((id) => ({ module_id: id, config: map.get(id)! }));
+  }
+
+  public async listModuleWidgets(moduleId: string): Promise<EgernWidgetDef[]> {
+    await this.init();
+    const rows = await this.getDb().fetchAll<any>(
+      'SELECT name, script_name, env_json FROM module_widgets WHERE module_id = ? AND enabled = 1 ORDER BY ord ASC, id ASC',
+      [moduleId]
+    );
+    const out: EgernWidgetDef[] = [];
+    for (const r of rows) {
+      const name = String(r.name || '').trim();
+      if (!name) continue;
+      const env: Record<string, string> = {};
+      try {
+        const parsed = r.env_json ? JSON.parse(r.env_json) : {};
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed)) env[k] = v === null || v === undefined ? '' : String(v);
+        }
+      } catch {}
+      out.push({ name, script_name: String(r.script_name || name).trim() || name, env });
+    }
+    return out;
+  }
+
+  public async getActiveWidgets(): Promise<Array<EgernWidgetDef & { module_id: string }>> {
+    await this.init();
+    const rows = await this.getDb().fetchAll<any>(`
+      SELECT w.module_id, w.name, w.script_name, w.env_json
+      FROM module_widgets w
+      JOIN app_modules a ON w.module_id = a.id
+      WHERE a.enabled = 1 AND w.enabled = 1
+      ORDER BY a.rowid ASC, w.ord ASC, w.id ASC
+    `);
+    const out: Array<EgernWidgetDef & { module_id: string }> = [];
+    for (const r of rows) {
+      const name = String(r.name || '').trim();
+      if (!name) continue;
+      const env: Record<string, string> = {};
+      try {
+        const parsed = r.env_json ? JSON.parse(r.env_json) : {};
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed)) env[k] = v === null || v === undefined ? '' : String(v);
+        }
+      } catch {}
+      out.push({
+        module_id: String(r.module_id || ''),
+        name,
+        script_name: String(r.script_name || name).trim() || name,
+        env,
+      });
+    }
+    return out;
+  }
+
+  /** 模块列表展示用：各模块 http_captures / widgets 数量汇总 */
+  public async getModuleExtrasCounts(): Promise<Record<string, { httpCaptureCount: number; widgetCount: number }>> {
+    await this.init();
+    const out: Record<string, { httpCaptureCount: number; widgetCount: number }> = {};
+    const capRows = await this.getDb().fetchAll<any>(
+      'SELECT module_id, COUNT(*) AS c FROM module_http_captures WHERE enabled = 1 GROUP BY module_id'
+    );
+    for (const r of capRows) {
+      const id = String(r.module_id);
+      if (!out[id]) out[id] = { httpCaptureCount: 0, widgetCount: 0 };
+      out[id].httpCaptureCount = Number(r.c || 0);
+    }
+    const wRows = await this.getDb().fetchAll<any>(
+      'SELECT module_id, COUNT(*) AS c FROM module_widgets WHERE enabled = 1 GROUP BY module_id'
+    );
+    for (const r of wRows) {
+      const id = String(r.module_id);
+      if (!out[id]) out[id] = { httpCaptureCount: 0, widgetCount: 0 };
+      out[id].widgetCount = Number(r.c || 0);
+    }
+    return out;
+  }
+
+  public async getModuleEnv(moduleId: string): Promise<Record<string, string>> {
+    await this.init();
+    const r = await this.getDb().fetchOne<any>('SELECT module_env FROM app_modules WHERE id = ?', [moduleId]);
+    if (!r || !r.module_env) return {};
+    try {
+      const obj = JSON.parse(r.module_env);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(obj)) out[k] = v === null || v === undefined ? '' : String(v);
+      return out;
+    } catch {
+      return {};
+    }
   }
 
   /**

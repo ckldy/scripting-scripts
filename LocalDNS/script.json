@@ -12,14 +12,14 @@
     "en" : ""
   },
   "iconImage" : "",
-  "version" : "1.15.39",
+  "version" : "1.15.47",
   "permissions" : null,
   "color" : "#6366f1",
   "contributors" : [
 
   ],
   "icon" : "shield.lefthalf.filled",
-  "description" : "本地 DNS 与安全服务系统，v1.15.39 修复境外解析双点失效与代理节点全灭死锁：Unified Hub 编译时保护解析器自身上游域名并过滤模块带入的 DOMAIN,dns.google,REJECT 规则；google_doh 改为 IP 型 8.8.4.4 端点摆脱 dns.google 域名依赖；cp.cloudflare.com 静态引导解析，Surge 节点测速不再依赖境外上游；境外回落步超时提至 4s 并新增直连 TCP DNS 应急回落与 IP 型境外备用上游；构建号 20261217。",
+  "description" : "本地 DNS 与安全服务系统，v1.15.47 完成 Egern 第二三批兼容：HTTP 抓包声明映射 Surge HTTP Capture API；ctx.ssh 本地桥接 Scripting SSHClient（回环+令牌鉴权、exec/SFTP）；Egern widgets 小组件渲染（widget.tsx + /api/v1/egern/widget/render 沙箱 + DSL 渲染与快照）；模块 env 精确优先级与适配器 v3；构建号 20261217。",
   "remoteResource" : null,
   "remoteDefinitionId" : null,
   "entry" : "index.tsx",

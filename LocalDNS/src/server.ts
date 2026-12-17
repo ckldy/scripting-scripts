@@ -13,6 +13,7 @@ import { SurgeService } from './surge-service';
 import { SurgeDatabase } from './surge-db';
 import { metrics } from './metrics';
 import { handleSurgeApiRequest } from './surge-api';
+import { handleEgernBridgeRequest } from './egern-bridge';
 import { ProcessGuardian } from './guardian';
 import { TrafficManager } from './traffic';
 import { AdHunterService } from './ad-hunter';
@@ -202,7 +203,15 @@ export class LocalDnsServer {
       SurgeService.get().setProxyHostsListener(() => {
         try { DiversionEngine.get().reloadLocalRules(); } catch {}
       });
-      SurgeService.get().refreshProxyBootstrapHosts().catch(() => {});
+      SurgeService.get()
+        .refreshProxyBootstrapHosts()
+        .then((res) => {
+          if (!res.ok) return;
+          // 启动后清一次 Surge DNS 缓存：LocalDNS 未就绪期间 Surge 可能缓存了公共 DNS 回退结果
+          // 或节点域名的旧 SERVFAIL，不清会拖死代理与境外解析
+          return SurgeService.get().callSurgeApi('/v1/dns/flush', 'POST', {});
+        })
+        .catch(() => {});
       // 60s 一次：Surge 刚启动、节点还在连接时，尽快学会节点域名（本地 GET，开销可忽略）
       if (this.bootstrapTimer) {
         clearInterval(this.bootstrapTimer);
@@ -472,6 +481,12 @@ export class LocalDnsServer {
       if (path === '/metrics') {
         const metrics = AuditManager.get().generatePrometheusMetrics();
         return textResponse(metrics, 200, 'text/plain; version=0.0.4; charset=utf-8');
+      }
+
+      // Egern 本地桥（ctx.ssh / 小组件渲染）：回环 + 令牌鉴权在桥内处理
+      if (path.startsWith('/api/v1/egern/')) {
+        const bridgeResp = await handleEgernBridgeRequest(req, path, method);
+        if (bridgeResp) return bridgeResp;
       }
 
       // REST API routing

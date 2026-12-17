@@ -7,7 +7,7 @@
 
 import { Script } from 'scripting';
 import { Store } from '../src/store';
-import { DnsResolver } from '../src/resolver';
+import { DnsResolver, BOOTSTRAP_HOSTS } from '../src/resolver';
 import { CacheManager } from '../src/cache';
 import { SurgeService } from '../src/surge-service';
 import { serializeDnsPacket } from '../src/dns-packet';
@@ -59,13 +59,28 @@ async function main(): Promise<void> {
 
   console.log('— 3.5 解析器上游保护 —');
   const upstream = store.getUpstreamConfig();
-  check('foreign 已迁移 IP 型备用节点 1.0.0.1', (upstream.foreign || []).some((n: any) => String(n.addr || '').includes('1.0.0.1')));
-  const googleDoh = (upstream.foreign || []).find((n: any) => n.tag === 'google_doh');
-  check('google_doh 已迁移为 IP 型 DoH（不依赖 dns.google）', Boolean(googleDoh && String(googleDoh.addr || '').includes('8.8.4.4')), googleDoh?.addr);
+  const hostOf = (addr: string) => String(addr || '').replace(/^[a-z0-9]+:\/\//i, '').split('/')[0].split(':')[0].toLowerCase();
+  const foreignHosts = (upstream.foreign || []).map((n: any) => hostOf(n.addr));
+  const ecsHosts = (upstream.foreign_ecs || []).map((n: any) => hostOf(n.addr));
+  check('foreign 已迁移为域名型 cloudflare-dns.com', foreignHosts.includes('cloudflare-dns.com'), foreignHosts);
+  check('foreign 已迁移为域名型 dns.quad9.net', foreignHosts.includes('dns.quad9.net'), foreignHosts);
   check(
-    'foreign_ecs 已迁移 IP 型备用节点 8.8.8.8 / 9.9.9.9',
-    (upstream.foreign_ecs || []).some((n: any) => String(n.addr || '').includes('8.8.8.8')) &&
-      (upstream.foreign_ecs || []).some((n: any) => String(n.addr || '').includes('9.9.9.9'))
+    'foreign 不再包含被封的默认 IP 型 DoH（1.1.1.1 / 1.0.0.1 / 8.8.4.4）',
+    !foreignHosts.some((h: string) => ['1.1.1.1', '1.0.0.1', '8.8.4.4', '8.8.8.8', '9.9.9.9'].includes(h)),
+    foreignHosts
+  );
+  check(
+    'foreign_ecs 为域名型且不含被封 IP 型默认节点',
+    ecsHosts.includes('cloudflare-dns.com') &&
+      ecsHosts.includes('dns.quad9.net') &&
+      !ecsHosts.some((h: string) => ['8.8.8.8', '9.9.9.9', '1.1.1.1', '1.0.0.1'].includes(h)),
+    ecsHosts
+  );
+  check(
+    'cloudflare-dns.com bootstrap 首选真实 CDN IP',
+    BOOTSTRAP_HOSTS['cloudflare-dns.com']?.ipv4?.[0] === '104.16.249.249' &&
+      BOOTSTRAP_HOSTS['cloudflare-dns.com']?.ipv4?.[1] === '104.16.248.249',
+    BOOTSTRAP_HOSTS['cloudflare-dns.com']
   );
   const hub = await SurgeService.get().compileUnifiedHubModule();
   check('Hub 不再包含 dns.google REJECT', !/^DOMAIN,dns\.google,REJECT/m.test(hub));

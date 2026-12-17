@@ -117,8 +117,22 @@ check('bootstrapPlayerResponse 经就地清洗剥离 adPlacements', !('adPlaceme
 check('bootstrapPlayerResponse 经就地清洗剥离 playerAds', !('playerAds' in fresh));
 check('bootstrapPlayerResponse 保留 streamingData', !!(fresh.streamingData));
 check('bootstrapPlayerResponse 保留 adBreakHeartbeatParams', fresh.adBreakHeartbeatParams === 'x');
+// 4.32.0：同对象二次污染也要重扫剥离
+fresh.adPlacements = [1];
+fresh.playerAds = [2];
+for (const t of timers) t();
+check('bootstrapPlayerResponse 同对象二次写入广告键也会被重扫剥离', !('adPlacements' in fresh) && !('playerAds' in fresh));
+const sameInit = sandbox.ytInitialPlayerResponse;
+sameInit.adPlacements = [9];
+sameInit.playerAds = [8];
+for (const t of timers) t();
+check('ytInitialPlayerResponse 同对象二次写入广告键也会被重扫剥离', !('adPlacements' in sameInit) && !('playerAds' in sameInit));
 check('ytplayer 就地清洗已命中', !!(sandbox.__adblockHub && sandbox.__adblockHub.ytPlayerPruned > 0), sandbox.__adblockHub);
-check('诊断版本为 4.30.0', !!(sandbox.__adblockHub && sandbox.__adblockHub.version === '4.30.0'), sandbox.__adblockHub && sandbox.__adblockHub.version);
+check('诊断版本为 4.32.0', !!(sandbox.__adblockHub && sandbox.__adblockHub.version === '4.32.0'), sandbox.__adblockHub && sandbox.__adblockHub.version);
+check('元数据声明 @inject-into page（原生 MAIN world）', /^\/\/\s*@inject-into\s+page\s*$/m.test(code));
+check('旧版 nonce 桥接已移除', code.indexOf('__adhubPageBridgeDone') === -1 && code.indexOf('__adhubPW') === -1 && code.indexOf('injectPageWorldNeutralizer') === -1);
+check('XHR responseText/response 清洗钩子存在', code.indexOf("Object.defineProperty(xhrProto, 'responseText'") !== -1 && code.indexOf("Object.defineProperty(xhrProto, 'response'") !== -1);
+check('Shorts adClientParams.isAd 识别存在', code.indexOf('hasReelAdMarker') !== -1 && code.indexOf('adClientParams') !== -1);
 
 // 4.5.0 新增：标准化只读诊断接口（给 LocalDNS 核验用）
 const st = sandbox.__LOCALDNS_ADBLOCK_STATUS__;
@@ -145,8 +159,21 @@ const guide = new sandbox.Response('https://www.youtube.com/youtubei/v1/guide?ke
 const getWatch = new sandbox.Response('https://www.youtube.com/youtubei/v1/get_watch?key=x');
 const page = new sandbox.Response('https://www.youtube.com/watch?v=abc');
 const media = new sandbox.Response('https://rr4---sn-x.googlevideo.com/videoplayback?x=1');
+const resolveUrl = new sandbox.Response('https://www.youtube.com/youtubei/v1/resolve_url?key=x', {
+  endpoint: { watchEndpoint: { unserializedPrefetchData: { playerResponse: { adPlacements: [1], playerAds: [2], streamingData: { formats: [7] }, adBreakHeartbeatParams: 'hb' } } } }
+});
+const playlist = new sandbox.Response('https://www.youtube.com/youtubei/v1/playlist?list=x', {
+  contents: { adPlacements: [1], adSlots: [2], streamingData: { formats: [3] } }
+});
+const shorts = new sandbox.Response('https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?key=x', {
+  entries: [
+    { command: { reelWatchEndpoint: { adClientParams: { isAd: true }, videoId: 'ad1' } } },
+    { command: { reelWatchEndpoint: { adClientParams: { isAd: false }, videoId: 'ok1' } } },
+    { command: { reelWatchEndpoint: { videoId: 'ok2' } } }
+  ]
+});
 
-Promise.all([api.json(), apiGoogle.json(), next.json(), browse.json(), search.json(), guide.json(), getWatch.json(), page.json(), media.json(), api.text(), browse.text(), page.text()]).then(([a, ag, n, b, s, g, gw, p, m, at, bt, pt]) => {
+Promise.all([api.json(), apiGoogle.json(), next.json(), browse.json(), search.json(), guide.json(), getWatch.json(), page.json(), media.json(), api.text(), browse.text(), page.text(), resolveUrl.json(), playlist.json(), shorts.json()]).then(([a, ag, n, b, s, g, gw, p, m, at, bt, pt, ru, pl, sh]) => {
   check('/youtubei/ player json 已剥离 ads', !('adPlacements' in a) && !('playerAds' in a));
   check('youtubei.googleapis.com 原样放行（分流给 YouTube Enhance）', 'adPlacements' in ag && 'playerAds' in ag);
   check('/youtubei/ next json 已剥离 ads', !('adPlacements' in n) && !('playerAds' in n));
@@ -160,6 +187,11 @@ Promise.all([api.json(), apiGoogle.json(), next.json(), browse.json(), search.js
   check('/player text 已剥离 ads', !JSON.parse(at).adPlacements);
   check('/browse text 原样放行', 'adPlacements' in JSON.parse(bt));
   check('非 /youtubei/ text 原样放行', 'adPlacements' in JSON.parse(pt));
+  check('/resolve_url json 预取 playerResponse 已剥离 ads', !!(ru && ru.endpoint && ru.endpoint.watchEndpoint && ru.endpoint.watchEndpoint.unserializedPrefetchData && ru.endpoint.watchEndpoint.unserializedPrefetchData.playerResponse && !('adPlacements' in ru.endpoint.watchEndpoint.unserializedPrefetchData.playerResponse) && !('playerAds' in ru.endpoint.watchEndpoint.unserializedPrefetchData.playerResponse) && !!(ru.endpoint.watchEndpoint.unserializedPrefetchData.playerResponse.streamingData)));
+  check('/playlist json 已剥离 adPlacements/adSlots', !!(pl && pl.contents && !('adPlacements' in pl.contents) && !('adSlots' in pl.contents) && !!(pl.contents.streamingData)));
+  check('/reel/reel_watch_sequence 移除 Shorts adClientParams.isAd 条目', !!(sh && Array.isArray(sh.entries) && sh.entries.length === 2 && sh.entries.every(e => e.command.reelWatchEndpoint.videoId !== 'ad1')));
+  const shortsParsed = sandbox.JSON.parse(JSON.stringify({ entries: [{ command: { reelWatchEndpoint: { adClientParams: { isAd: true }, videoId: 'ad2' } } }, { command: { reelWatchEndpoint: { adClientParams: { isAd: false }, videoId: 'ok3' } } }] }));
+  check('JSON.parse 路径同样移除 Shorts adClientParams.isAd 条目', !!(shortsParsed && Array.isArray(shortsParsed.entries) && shortsParsed.entries.length === 1 && shortsParsed.entries[0].command.reelWatchEndpoint.videoId === 'ok3'));
 
   // 遮罩：只摘 opened + pointer-events，绝不拔节点
   const cleanTicks = timers.slice(1);

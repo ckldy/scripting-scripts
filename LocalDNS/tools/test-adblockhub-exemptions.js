@@ -206,7 +206,9 @@ check('普通站点：不改写全局 html/body 布局（仅 .fixbody）', web.c
 check('普通站点：改写 AdProvider', web.adProviderOverridden === true);
 // adsbygoogle 是普通赋值，这个 runtime 的 vm 不镜像，无法断言（浏览器里必然生效）
 check('YouTube 与普通站点行为不同', yt.adProviderOverridden !== web.adProviderOverridden);
-check('版本号 4.30.0', yt.status && yt.status.version === '4.30.0');
+check('版本号 4.32.0', yt.status && yt.status.version === '4.32.0');
+check('元数据声明 @inject-into page（原生 MAIN world）', /^\/\/\s*@inject-into\s+page\s*$/m.test(SRC));
+check('旧版 nonce 桥接已移除', SRC.indexOf('__adhubPageBridgeDone') === -1 && SRC.indexOf('__adhubPW') === -1 && SRC.indexOf('injectPageWorldNeutralizer') === -1);
 check('贴片：彻底移除 16x 快进（无 playbackRate 改写）',
   SRC.indexOf('playbackRate = 16') === -1 && SRC.indexOf('playbackRate < 16') === -1);
 check('贴片：安全 seek 默认开启（仅 duration <= 600 且 readyState >= 2 时瞬跳）',
@@ -228,8 +230,8 @@ check('广告：onAdState 自动静音与瞬跳', /video\.muted = true/.test(adS
 check('#adhub-off 会强制重载（否则只改 hash 不重跑脚本），上次 A/B 会得到假结果',
   SRC.indexOf("adhub_off_reloaded") !== -1 && SRC.indexOf('location.reload()') !== -1);
 check('Response 钩子不含 get_watch（播放红线）', !/\(\?:player\|next\|get_watch/.test(SRC));
-check('Response 钩子播放白名单保持窄口径', /player\|next\|reel\\\/reel_watch_sequence/.test(SRC));
-check('Response 钩子仅限浏览器域名（不碰 youtubei.googleapis.com）', /host === 'www\.youtube\.com' \|\| host === 'm\.youtube\.com' \|\| host === 'music\.youtube\.com'/.test(SRC));
+check('Response 钩子播放白名单含 player/next/playlist/resolve_url/reel', /player\|next\|playlist\|resolve_url\|reel/.test(SRC));
+check('Response 钩子仅限浏览器域名（不碰 youtubei.googleapis.com）', /host === 'www\.youtube\.com' \|\| host === 'youtube\.com' \|\| host === 'm\.youtube\.com' \|\| host === 'music\.youtube\.com'/.test(SRC));
 check('网络广告诱饵拦截存在（避免 DNS 0.0.0.0 触发反广告墙）', /function isYtAdBaitUrl/.test(SRC) && /_adhubBait/.test(SRC));
 // 唯一允许的 reload 是 #adhub-off 分支里的那一次（4.13.5）；拆墙/退让都不许自动重载。
 const reloadIdx = SRC.indexOf('location.reload()');

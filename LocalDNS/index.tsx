@@ -86,13 +86,6 @@ function LocalDnsApp() {
   const [isRunning, setIsRunning] = useState<boolean>(server.getIsRunning());
   const [port, setPort] = useState<number>(server.getPort());
 
-  // Native System VPN state
-  const [vpnState, setVpnState] = useState<{ status: string; active: boolean }>({
-    status: 'disconnected',
-    active: false,
-  });
-  const [isVpnToggling, setIsVpnToggling] = useState<boolean>(false);
-
   // Stats state
   const [stats, setStats] = useState(AuditManager.get().getStats());
   const [lastRefreshed, setLastRefreshed] = useState<string>(
@@ -125,55 +118,6 @@ function LocalDnsApp() {
   const refreshStats = () => {
     setStats(AuditManager.get().getStats());
     setLastRefreshed(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
-    refreshVpnState();
-  };
-
-  const refreshVpnState = async () => {
-    try {
-      if (typeof VPN !== 'undefined' && VPN.getState) {
-        const s = await VPN.getState();
-        setVpnState({ status: s.status, active: s.active });
-      }
-    } catch {}
-  };
-
-
-  const handleToggleVpn = async () => {
-    if (typeof VPN === 'undefined') {
-      setStatusMessage('当前环境不支持 Scripting 原生 VPN API');
-      return;
-    }
-    setIsVpnToggling(true);
-    try {
-      const cur = await VPN.getState();
-      if (cur.active || cur.status === 'connected') {
-        setStatusMessage('正在停止原生纯净 VPN 隧道...');
-        const next = await VPN.stop();
-        setVpnState({ status: next.status, active: next.active });
-        setStatusMessage('原生系统 VPN 已断开');
-      } else {
-        setStatusMessage('正在启动原生纯净 VPN 隧道...');
-        const next = await VPN.start();
-        setVpnState({ status: next.status, active: next.active });
-        setStatusMessage('🛡️ 原生系统级 VPN 已成功连接！全设备广告已由本地直接接管！');
-      }
-    } catch (err: any) {
-      setStatusMessage(`VPN 控制失败: ${err.message}`);
-    } finally {
-      setIsVpnToggling(false);
-    }
-  };
-
-  const installAppleDnsProfile = async () => {
-    if (!isRunning) {
-      server.start(port);
-      setIsRunning(true);
-    }
-    const profileUrl = `http://127.0.0.1:${port}/localdns.mobileconfig`;
-    if (typeof Safari !== 'undefined' && Safari.openURL) {
-      await Safari.openURL(profileUrl);
-      setStatusMessage('正在下载 Apple 官方原生加密 DNS 描述文件（已合入 LocalDNS 根证书与内核级 DoH）。请前往 iOS「设置」➔「已下载描述文件」安装！');
-    }
   };
 
   const handleToggleServer = async () => {
@@ -414,59 +358,6 @@ function LocalDnsApp() {
           </HStack>
         </Section>
 
-        {/* 🛡️ 原生系统级零外挂纯净闭环控制专区 */}
-        <Section
-          header={<Text>🛡️ 原生系统级零外挂纯净闭环</Text>}
-          footer={<Text>无需安装任何第三方外挂软件（如 Surge/Loon/小火箭），直接通过 iOS 原生能力闭环完成广告拦截与切片清洗。</Text>}
-        >
-          {/* Scripting 原生 VPN 隧道控制 */}
-          <HStack alignment="center">
-            <Image
-              systemName={vpnState.active || vpnState.status === 'connected' ? 'lock.shield.fill' : 'shield.slash.fill'}
-              tint={vpnState.active || vpnState.status === 'connected' ? '#10b981' : '#6b7280'}
-            />
-            <VStack alignment="leading">
-              <Text bold>
-                {vpnState.active || vpnState.status === 'connected'
-                  ? '原生纯净 VPN 运行中'
-                  : '原生纯净 VPN 未连接'}
-              </Text>
-              <Text font="caption" foregroundStyle="secondaryLabel">
-                {vpnState.active || vpnState.status === 'connected'
-                  ? '状态: 已连接 · 全设备流量由本地闭环接管'
-                  : `状态: ${vpnState.status} · 点击一键启动系统原生隧道`}
-              </Text>
-            </VStack>
-            <Spacer />
-            <Button
-              title={
-                isVpnToggling
-                  ? '切换中...'
-                  : vpnState.active || vpnState.status === 'connected'
-                  ? '断开'
-                  : '一键启动'
-              }
-              action={handleToggleVpn}
-            />
-          </HStack>
-
-          {/* Apple 原生加密 DNS 描述文件安装 */}
-          <HStack alignment="center">
-            <Image systemName="arrow.down.doc.fill" tint="#3b82f6" />
-            <VStack alignment="leading">
-              <Text bold>Apple 原生加密 DNS 描述文件</Text>
-              <Text font="caption" foregroundStyle="secondaryLabel">
-                系统内核级 DoH 直连 · 零耗电 · 自动拦截 18.5 万条广告
-              </Text>
-            </VStack>
-            <Spacer />
-            <Button
-              title="一键安装"
-              action={installAppleDnsProfile}
-            />
-          </HStack>
-        </Section>
-
         {/* 提示信息 */}
         {statusMessage ? (
           <Section>
@@ -614,67 +505,11 @@ function LocalDnsApp() {
         {/* 零外挂纯净闭环与引流详细指南 */}
         <Section
           header={<Text>零外挂纯净闭环与引流详细指南</Text>}
-          footer={<Text>LocalDNS 支持 Scripting 原生系统级 VPN、Apple 原生加密 DNS 描述文件与 Wi-Fi 代理，无需依赖任何第三方 App 即可实现全自动去广告闭环。</Text>}
+          footer={<Text>LocalDNS 支持 Surge / Loon 等专业代理工具通过本地 DoH 接管，也支持小火箭与局域网设备接入。</Text>}
         >
-          {/* 方案 1：Scripting 原生全局 VPN 隧道 */}
+          {/* 方案 1：Surge 专属安全 DoH 接管 */}
           <VStack alignment="leading">
-            <Text bold font="headline">⚡️ 方案 1：Scripting 原生全局 VPN (首选推荐·一键闭环)</Text>
-            <Text font="caption" foregroundStyle="secondaryLabel">
-              完全不需要安装 Surge、Loon、小火箭等任何外部软件！直接由 Scripting 官方系统级 VPN 隧道接管：
-            </Text>
-            <Text font="caption">
-              1. 点击上方「🛡️ 原生系统级零外挂纯净闭环」专区的【一键启动】按键；
-            </Text>
-            <Text font="caption">
-              2. 首次启动时系统会弹出 iOS 官方标准的“添加 VPN 配置”授权，点击“允许”；
-            </Text>
-            <Text font="caption">
-              3. 连接成功后，全手机所有网络流量立即由系统内核原生隧道无缝接管，广告切片与 18.5 万条域名由 LocalDNS 内部流水线直接清洗！
-            </Text>
-          </VStack>
-
-          <Button
-            title={
-              isVpnToggling
-                ? '正在操作原生 VPN...'
-                : vpnState.active || vpnState.status === 'connected'
-                ? '暂停 Scripting 原生 VPN 隧道'
-                : '一键启动 Scripting 原生纯净 VPN'
-            }
-            action={handleToggleVpn}
-          />
-
-          {/* 方案 2：Apple 原生加密 DNS 描述文件 */}
-          <VStack alignment="leading">
-            <Text bold font="headline">🍎 方案 2：Apple 原生加密 DNS 描述文件 (零外挂·零耗电·免代理)</Text>
-            <Text font="caption" foregroundStyle="secondaryLabel">
-              iOS 14+ 官方支持的系统级 Encrypted DNS (DoH) 标准，由苹果操作系统内核直接驱动：
-            </Text>
-            <Text font="caption">
-              1. 点击下方「安装 Apple 纯净 DNS 描述文件」，Safari 将提示允许下载配置文件；
-            </Text>
-            <Text font="caption">
-              2. 打开 iPhone「设置」➔ 顶部点击「已下载的描述文件」➔ 安装「LocalDNS 原生纯净加密 DNS」（已自动合入安全根证书与 DNS 设置）；
-            </Text>
-            <Text font="caption" foregroundStyle="systemRed">
-              3. 【关键必做】前往「设置」➔「通用」➔「关于本机」➔「证书信任设置」，开启 LocalDNS Root CA 完全信任！
-            </Text>
-            <Text font="caption">
-              4. 前往「设置」➔「通用」➔「VPN 与设备管理」➔「DNS」中勾选 LocalDNS；
-            </Text>
-            <Text font="caption">
-              5. 全局 18.5 万条广告域名由 iOS 内核直接阻断，后台零额外耗电，免开任何代理工具！
-            </Text>
-          </VStack>
-
-          <Button
-            title="一键安装 Apple 官方纯净 DNS 描述文件"
-            action={installAppleDnsProfile}
-          />
-
-          {/* 方案 3：Surge 专属安全 DoH 接管 */}
-          <VStack alignment="leading">
-            <Text bold font="headline">⚡️ 方案 3：Surge 专属安全 DoH (稳定极速推荐)</Text>
+            <Text bold font="headline">⚡️ 方案 1：Surge 专属安全 DoH (稳定极速推荐)</Text>
             <Text font="caption" foregroundStyle="secondaryLabel">
               标准安全 DoH 接口：https://127.0.0.1:9443/dns-query，全手机 App DNS 毫秒级防污染解析与广告拦截：
             </Text>
@@ -701,9 +536,9 @@ function LocalDnsApp() {
             />
           </HStack>
 
-          {/* 方案 4：Shadowrocket (小火箭·免证书全局接管) */}
+          {/* 方案 2：Shadowrocket (小火箭·免证书全局接管) */}
           <VStack alignment="leading">
-            <Text bold font="headline">📱 方案 4：Shadowrocket (小火箭·免证书极速接管)</Text>
+            <Text bold font="headline">📱 方案 2：Shadowrocket (小火箭·免证书极速接管)</Text>
             <Text font="caption" foregroundStyle="secondaryLabel">
               小火箭原生支持明文 HTTP DoH，无需安装和信任任何证书，只需 3 步：
             </Text>
@@ -723,9 +558,9 @@ function LocalDnsApp() {
             action={copyDohUrl}
           />
 
-          {/* 方案 5：电脑 / 局域网设备接入 (家庭 DNS 防火墙) */}
+          {/* 方案 3：电脑 / 局域网设备接入 (家庭 DNS 防火墙) */}
           <VStack alignment="leading">
-            <Text bold font="headline">💻 方案 5：电脑 / 局域网设备接入 (家庭 DNS 防火墙)</Text>
+            <Text bold font="headline">💻 方案 3：电脑 / 局域网设备接入 (家庭 DNS 防火墙)</Text>
             <Text font="caption" foregroundStyle="secondaryLabel">
               让局域网内的 Mac、Windows PC 或电视盒子通过当前手机进行过滤与加速：
             </Text>
