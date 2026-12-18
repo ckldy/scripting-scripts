@@ -14,7 +14,15 @@ import {
   useState,
 } from "scripting"
 import { appStore } from "../core/store"
-import type { CoverBlurMode, DiagnosticEntry, IncognitoMode, PlayerDecodeMode } from "../core/types"
+import type {
+  CoverBlurMode,
+  DiagnosticEntry,
+  DockMaterial,
+  DockStyle,
+  IncognitoMode,
+  PlayerDecodeMode,
+  TopBarStyle,
+} from "../core/types"
 import { DanmakuSettingsSection } from "./DanmakuSettingsView"
 
 const RATES = [0.75, 1.0, 1.25, 1.5, 2.0]
@@ -119,6 +127,64 @@ export function SettingsView() {
         </Text>
       </Section>
 
+      <Section header={<Text>顶栏与底栏外观</Text>}>
+        <Picker
+          title="追剧/历史顶栏样式"
+          value={settings.topBarStyle || "frosted"}
+          onChanged={(v: string) => appStore.updateSettings({ topBarStyle: v as TopBarStyle })}
+        >
+          <Text tag="default">默认</Text>
+          <Text tag="frosted">渐变磨砂</Text>
+        </Picker>
+        <Picker
+          title="顶栏不透明度"
+          value={String(settings.topBarOpacity ?? 0.85)}
+          onChanged={(v: string) => appStore.updateSettings({ topBarOpacity: Number(v) })}
+        >
+          {[0.6, 0.75, 0.85, 1].map((value) => (
+            <Text key={value} tag={String(value)}>
+              {`${Math.round(value * 100)}%`}
+            </Text>
+          ))}
+        </Picker>
+        <Picker
+          title="底栏样式"
+          value={settings.dockStyle || "traditional"}
+          onChanged={(v: string) => appStore.updateSettings({ dockStyle: v as DockStyle })}
+        >
+          <Text tag="traditional">传统底栏</Text>
+          <Text tag="floating">悬浮底栏</Text>
+        </Picker>
+        <Picker
+          title="悬浮底栏材质"
+          value={settings.dockMaterial || "frosted"}
+          onChanged={(v: string) => appStore.updateSettings({ dockMaterial: v as DockMaterial })}
+        >
+          <Text tag="default">默认</Text>
+          <Text tag="frosted">磨砂半透明</Text>
+          <Text tag="glass">液态玻璃（iOS 26+）</Text>
+        </Picker>
+        <Picker
+          title="悬浮底栏不透明度"
+          value={String(settings.dockOpacity ?? 0.85)}
+          onChanged={(v: string) => appStore.updateSettings({ dockOpacity: Number(v) })}
+        >
+          {[0.6, 0.75, 0.85, 1].map((value) => (
+            <Text key={value} tag={String(value)}>
+              {`${Math.round(value * 100)}%`}
+            </Text>
+          ))}
+        </Picker>
+        <Toggle
+          title="悬浮底栏自动收起"
+          value={settings.dockAutoCollapse !== false}
+          onChanged={(v) => appStore.updateSettings({ dockAutoCollapse: v })}
+        />
+        <Text font={11} foregroundStyle="tertiaryLabel">
+          悬浮底栏使用系统材质与动效；液态玻璃在 iOS 26 以下自动回退为磨砂。
+        </Text>
+      </Section>
+
       <Section header={<Text>播放设置</Text>}>
         <Picker
           title="视频解码引擎"
@@ -188,7 +254,7 @@ export function SettingsView() {
 
       <Section
         header={<Text>WebDAV 云同步（密码存 Keychain）</Text>}
-        footer={<Text>与原版明文 JSON 存储不同，本版将 WebDAV 密码隔离保存于系统 Keychain。</Text>}
+        footer={<Text>本版备份为压缩格式（Apple 压缩，自动兼容旧版明文 JSON），旧版本客户端可能无法读取压缩后的云端备份；WebDAV 密码隔离保存于系统 Keychain。自动同步按追剧/历史/搜索/按剧跳过合并，冲突时重拉合并一次。</Text>}
       >
         <TextField
           title="服务器地址"

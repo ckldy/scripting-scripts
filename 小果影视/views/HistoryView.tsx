@@ -38,11 +38,15 @@ export function HistoryView() {
   const [history, setHistory] = useState<WatchEntry[]>(appStore.history)
   const [sourceFilter, setSourceFilter] = useState("all")
   const [blurMode, setBlurMode] = useState(appStore.settings.coverBlurMode)
+  const [topBarStyle, setTopBarStyle] = useState(appStore.settings.topBarStyle || "frosted")
+  const [topBarOpacity, setTopBarOpacity] = useState(appStore.settings.topBarOpacity ?? 0.85)
 
   useEffect(() => {
     return appStore.subscribe(() => {
       setHistory(appStore.history)
       setBlurMode(appStore.settings.coverBlurMode)
+      setTopBarStyle(appStore.settings.topBarStyle || "frosted")
+      setTopBarOpacity(appStore.settings.topBarOpacity ?? 0.85)
     })
   }, [])
 
@@ -67,6 +71,12 @@ export function HistoryView() {
     <List
       navigationTitle="观看记录"
       navigationBarTitleDisplayMode="inline"
+      toolbarBackground={
+        topBarStyle === "frosted"
+          ? "ultraThinMaterial"
+          : { color: "systemBackground", opacity: topBarOpacity }
+      }
+      toolbarBackgroundVisibility="visible"
       toolbar={{
         topBarTrailing: (
           <Button

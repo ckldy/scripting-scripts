@@ -30,9 +30,11 @@ export function SearchView({ sourceId }: { sourceId: string }) {
   const [hasMore, setHasMore] = useState(false)
   const [hasSearched, setHasSearched] = useState(false)
   const [selectedDrama, setSelectedDrama] = useState<Drama | null>(null)
+  const [category, setCategory] = useState("")
   const searchSeqRef = useRef(0)
 
   const modInfo = moduleManager.getModule(sourceId)
+  const searchCategories = modInfo?.manifest.searchCategories || []
   const blurMode = appStore.settings.coverBlurMode
   const blurred = blurMode === "all" || (blurMode === "adult" && !!modInfo?.manifest.adult)
 
@@ -65,7 +67,7 @@ export function SearchView({ sourceId }: { sourceId: string }) {
     }
   }, [query, sourceId])
 
-  const runSearch = async (kw: string, targetPage = 1) => {
+  const runSearch = async (kw: string, targetPage = 1, cat = category) => {
     const q = kw.trim()
     if (!q) return
     const seq = ++searchSeqRef.current
@@ -78,7 +80,7 @@ export function SearchView({ sourceId }: { sourceId: string }) {
       appStore.addRecentSearch(q)
     }
     try {
-      const res = await moduleManager.search(sourceId, targetPage, q)
+      const res = await moduleManager.search(sourceId, targetPage, q, cat || undefined)
       if (seq !== searchSeqRef.current) return
       if (targetPage === 1) {
         setResults(res.items || [])
@@ -129,6 +131,39 @@ export function SearchView({ sourceId }: { sourceId: string }) {
             action={() => void runSearch(query, 1)}
           />
         </HStack>
+
+        {searchCategories.length > 0 ? (
+          <VStack alignment="leading" spacing={6}>
+            <Text font={13} bold foregroundStyle="secondaryLabel">
+              搜索分类
+            </Text>
+            <ScrollView axes="horizontal" scrollIndicator="hidden">
+              <HStack spacing={8}>
+                <Button
+                  title="全部"
+                  buttonStyle={category === "" ? "borderedProminent" : "bordered"}
+                  controlSize="small"
+                  action={() => {
+                    setCategory("")
+                    if (query.trim() && hasSearched) void runSearch(query, 1, "")
+                  }}
+                />
+                {searchCategories.map((cat) => (
+                  <Button
+                    key={cat.id}
+                    title={cat.name}
+                    buttonStyle={category === cat.id ? "borderedProminent" : "bordered"}
+                    controlSize="small"
+                    action={() => {
+                      setCategory(cat.id)
+                      if (query.trim() && hasSearched) void runSearch(query, 1, cat.id)
+                    }}
+                  />
+                ))}
+              </HStack>
+            </ScrollView>
+          </VStack>
+        ) : null}
 
         {suggestions.length > 0 && results.length === 0 ? (
           <VStack alignment="leading" spacing={8}>
@@ -214,7 +249,7 @@ export function SearchView({ sourceId }: { sourceId: string }) {
                 title={loading ? "加载中…" : "加载更多"}
                 buttonStyle="bordered"
                 disabled={loading}
-                action={() => void runSearch(query, page + 1)}
+                action={() => void runSearch(query, page + 1, category)}
               />
             ) : null}
           </VStack>

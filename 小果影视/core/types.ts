@@ -168,6 +168,7 @@ export interface ModuleManifest {
   continuousFeed?: boolean
   browserFingerprint?: boolean
   rankings?: RankingBoard[]
+  searchCategories?: Category[]
   mediaAuthPaths?: string[]
 }
 
@@ -246,6 +247,14 @@ export type CoverBlurMode = "off" | "adult" | "all"
 export type PlayerDecodeMode = "hardware4k" | "auto" | "system"
 export type IncognitoMode = "off" | "adult" | "all"
 export type VideoGravityMode = "resizeAspect" | "resizeAspectFill" | "resize"
+export type TopBarStyle = "default" | "frosted"
+export type DockStyle = "floating" | "traditional"
+export type DockMaterial = "default" | "frosted" | "glass"
+
+export interface DramaSkipRange {
+  introSeconds: number
+  outroSeconds: number
+}
 
 export interface AppSettings {
   coverBlurMode: CoverBlurMode
@@ -257,6 +266,7 @@ export interface AppSettings {
   danmakuSpeed: number
   danmakuArea: number
   danmakuBlockedWords: string
+  danmakuBlockEnabled: boolean
   incognitoMode: IncognitoMode
   filterHlsAds: boolean
   playerDecodeMode: PlayerDecodeMode
@@ -269,6 +279,13 @@ export interface AppSettings {
   backgroundAudio: boolean
   skipIntroSec: number
   skipOutroSec: number
+  dramaSkips: Record<string, DramaSkipRange>
+  topBarStyle: TopBarStyle
+  topBarOpacity: number
+  dockStyle: DockStyle
+  dockMaterial: DockMaterial
+  dockOpacity: number
+  dockAutoCollapse: boolean
   termsAcceptedVersion: number
   activeSourceId: string
   recentSearches: string[]

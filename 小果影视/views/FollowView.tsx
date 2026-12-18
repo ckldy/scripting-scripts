@@ -27,11 +27,15 @@ export function FollowView() {
   const [checking, setChecking] = useState(false)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [blurMode, setBlurMode] = useState(appStore.settings.coverBlurMode)
+  const [topBarStyle, setTopBarStyle] = useState(appStore.settings.topBarStyle || "frosted")
+  const [topBarOpacity, setTopBarOpacity] = useState(appStore.settings.topBarOpacity ?? 0.85)
 
   useEffect(() => {
     return appStore.subscribe(() => {
       setGroups(appStore.groupedFollows())
       setBlurMode(appStore.settings.coverBlurMode)
+      setTopBarStyle(appStore.settings.topBarStyle || "frosted")
+      setTopBarOpacity(appStore.settings.topBarOpacity ?? 0.85)
     })
   }, [])
 
@@ -67,6 +71,12 @@ export function FollowView() {
       <List
         navigationTitle="追剧"
         navigationBarTitleDisplayMode="inline"
+        toolbarBackground={
+          topBarStyle === "frosted"
+            ? "ultraThinMaterial"
+            : { color: "systemBackground", opacity: topBarOpacity }
+        }
+        toolbarBackgroundVisibility="visible"
         refreshable={async () => {
           await runCheckUpdates()
         }}

@@ -237,6 +237,31 @@ export class ModuleManager {
       }
     }
     validateDynamicHostsManifest(manifest)
+    if (manifest.searchCategories !== undefined) {
+      if (!Array.isArray(manifest.searchCategories)) {
+        throw new Error("searchCategories 必须是数组")
+      }
+      if (manifest.searchCategories.length > 0) {
+        const caps = Array.isArray(manifest.capabilities) ? manifest.capabilities : []
+        if (!caps.includes("search")) {
+          throw new Error("声明 searchCategories 时须同时声明 search 能力")
+        }
+      }
+      const seen = new Set<string>()
+      const normalized: Category[] = []
+      for (const item of manifest.searchCategories) {
+        if (!item || typeof item !== "object") throw new Error("searchCategories 每一项须包含 id 与 name")
+        const id = String((item as Category).id ?? "").trim()
+        const name = String((item as Category).name ?? "").trim()
+        if (!id || !name || id.length > 128 || /[|\/\\\x00\r\n]/.test(id)) {
+          throw new Error("searchCategories 的 id 或 name 无效")
+        }
+        if (seen.has(id)) throw new Error(`searchCategories 存在重复分类: ${id}`)
+        seen.add(id)
+        normalized.push({ id, name })
+      }
+      manifest.searchCategories = normalized
+    }
     return manifest
   }
 
@@ -782,7 +807,9 @@ export class ModuleManager {
     return await this.invoke<DramaPage>(id, "catalogPage", page, category)
   }
 
-  async search(id: string, page: number, query: string): Promise<DramaPage> {
+  async search(id: string, page: number, query: string, category?: string): Promise<DramaPage> {
+    const cat = (category ?? "").trim()
+    if (cat) return await this.invoke<DramaPage>(id, "search", page, query, cat)
     return await this.invoke<DramaPage>(id, "search", page, query)
   }
 

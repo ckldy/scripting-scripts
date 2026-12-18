@@ -21,11 +21,12 @@ import {
   useRef,
   useState,
 } from "scripting"
+import { replaceDanmakuEmoji } from "../core/danmakuEmoji"
 import { moduleManager } from "../core/moduleManager"
 import { validateExternalHttpUrl } from "../core/security"
 import { appStore } from "../core/store"
 import { streamProxy } from "../core/streamProxy"
-import { displayTitle, episodeNumberOf, type Chapter, type Drama, type MediaResult, type PlayerDecodeMode, type VideoGravityMode } from "../core/types"
+import { displayTitle, episodeNumberOf, type Chapter, type DanmakuCommentItem, type Drama, type DramaSkipRange, type MediaResult, type PlayerDecodeMode, type VideoGravityMode } from "../core/types"
 import { AccountLoginView } from "./AccountLoginView"
 import { DanmakuSettingsSection, applyDanmakuSettings } from "./DanmakuSettingsView"
 
@@ -190,6 +191,8 @@ export function PlayerView({
   const [showLoginSheet, setShowLoginSheet] = useState(false)
   const [rate, setRate] = useState(appStore.settings.defaultPlaybackRate || 1.0)
   const [danmakuOn, setDanmakuOn] = useState(appStore.settings.danmakuEnabled)
+  const [loadedComments, setLoadedComments] = useState<DanmakuCommentItem[]>([])
+  const [dramaSkip, setDramaSkip] = useState<DramaSkipRange>(() => appStore.dramaSkipFor(drama.id))
   const [decodeMode, setDecodeMode] = useState<PlayerDecodeMode>(
     appStore.settings.playerDecodeMode || "hardware4k"
   )
@@ -228,6 +231,18 @@ export function PlayerView({
     dropConfirmed: 0,
   })
 
+  useEffect(() => {
+    let prevKey = JSON.stringify(appStore.dramaSkipFor(drama.id))
+    return appStore.subscribe(() => {
+      const next = appStore.dramaSkipFor(drama.id)
+      const key = `${next.introSeconds}|${next.outroSeconds}`
+      if (key !== prevKey) {
+        prevKey = key
+        setDramaSkip(next)
+      }
+    })
+  }, [drama.id])
+
   const currentChapter = chapters[currentIndex]
   const sourceId = drama.source || drama.id.split(":")[0]
   const dramaTitle = displayTitle(drama)
@@ -260,6 +275,13 @@ export function PlayerView({
     controller.volume = Math.min(Math.max(volume, 0), 1)
     controller.muted = muted
     controller.backgroundAudioEnabled = backgroundAudio
+  }
+
+  const applyRate = (next: number) => {
+    const clamped = Math.min(4, Math.max(0.25, Math.round(next * 100) / 100))
+    setRate(clamped)
+    controller.playbackRate = clamped
+    appStore.updateSettings({ defaultPlaybackRate: clamped })
   }
 
   const applyLoopMode = async () => {
@@ -401,14 +423,16 @@ export function PlayerView({
       if (skipRef.current.chapterId !== currentChapter.id) {
         skipRef.current = { chapterId: currentChapter.id, introDone: false, outroDone: false }
       }
+      // 按剧设置优先，未设置时回退到全局跳过秒数
+      const dramaRange = appStore.dramaSkipFor(drama.id)
       // 片头跳过：仅在开头附近命中，避免用户回拖时被反复拉走
-      const intro = appStore.settings.skipIntroSec || 0
+      const intro = dramaRange.introSeconds > 0 ? dramaRange.introSeconds : appStore.settings.skipIntroSec || 0
       if (intro > 0 && !skipRef.current.introDone && pos >= 1 && pos < intro + 20) {
         skipRef.current.introDone = true
         void controller.seek(intro).catch(() => {})
       }
       // 片尾跳过：进入尾段直接切下一集，末集暂停
-      const outro = appStore.settings.skipOutroSec || 0
+      const outro = dramaRange.outroSeconds > 0 ? dramaRange.outroSeconds : appStore.settings.skipOutroSec || 0
       if (outro > 0 && dur > outro + 60 && pos >= dur - outro && !skipRef.current.outroDone) {
         skipRef.current.outroDone = true
         if (currentIndex + 1 < chapters.length) {
@@ -427,15 +451,23 @@ export function PlayerView({
     const offErr = controller.on("error", (err) => {
       if (!mountedRef.current) return
       const msg = err?.message || "未知播放错误"
-      setErrorMsg(`播放异常: ${msg}`)
-      appStore.addDiagnostic("error", sourceId, `播放器错误: ${msg}`)
+      const re = err?.readError
+      const detailParts: string[] = []
+      if (re?.stage) detailParts.push(`stage=${re.stage}`)
+      if (re?.ffmpegCode) detailParts.push(`ffmpeg=${re.ffmpegCode}`)
+      if (re?.httpStatus) detailParts.push(`http=${re.httpStatus}`)
+      if (re?.byteOffset !== undefined) detailParts.push(`offset=${re.byteOffset}`)
+      if (re?.line) detailParts.push(re.line)
+      const detail = detailParts.length > 0 ? ` [${detailParts.join(", ")}]` : ""
+      setErrorMsg(`播放异常: ${msg}${detail}`)
+      appStore.addDiagnostic("error", sourceId, `播放器错误: ${msg}${detail}`)
     })
     return () => {
       offEnded()
       offTime()
       offErr()
     }
-  }, [currentIndex, chapters.length])
+  }, [currentIndex, chapters.length, drama.id])
 
   useEffect(() => {
     let cancelled = false
@@ -459,10 +491,11 @@ export function PlayerView({
             buffering,
           })
         } catch (err) {
+          const stackLine = err instanceof Error && err.stack ? (err.stack.split("\n")[1] || "").trim() : ""
           appStore.addDiagnostic(
             "warn",
             sourceId,
-            `native+hardware 打开失败，自动回退 auto 模式: ${err instanceof Error ? err.message : String(err)}`
+            `native+hardware 打开失败，自动回退 auto 模式: ${err instanceof Error ? err.message : String(err)}${stackLine ? ` @ ${stackLine}` : ""}`
           )
           return await controller.open(playUrl, {
             backend: "auto",
@@ -508,6 +541,7 @@ export function PlayerView({
       setErrorMsg(null)
       setLoginRequired(false)
       setMediaSummary("")
+      setLoadedComments([])
       streamProxy.releaseSession(proxyTokenRef.current)
       proxyTokenRef.current = null
       try {
@@ -603,10 +637,11 @@ export function PlayerView({
           } catch (err) {
             streamProxy.releaseSession(candidateToken)
             lastErr = err
+            const stackLine = err instanceof Error && err.stack ? (err.stack.split("\n")[1] || "").trim() : ""
             appStore.addDiagnostic(
               "warn",
               sourceId,
-              `线路 ${idx + 1} 打开失败: ${err instanceof Error ? err.message : String(err)}`
+              `线路 ${idx + 1} 打开失败: ${err instanceof Error ? err.message : String(err)}${stackLine ? ` @ ${stackLine}` : ""}`
             )
           }
         }
@@ -627,7 +662,13 @@ export function PlayerView({
             .danmaku(sourceId, drama, currentChapter, currentIndex + 1, chapters.length)
             .then((comments) => {
               if (!cancelled && comments.length > 0) {
-                void controller.loadDanmaku(comments)
+                // 原生弹幕只支持文本，将红果 [表情名] 映射为 Unicode emoji
+                const mapped: DanmakuCommentItem[] = comments.map((item) => ({
+                  ...item,
+                  text: replaceDanmakuEmoji(String(item.text ?? "")),
+                }))
+                setLoadedComments(mapped)
+                void controller.loadDanmaku(mapped)
               }
             })
             .catch(() => {})
@@ -710,11 +751,7 @@ export function PlayerView({
                   <Button
                     key={r}
                     title={r === rate ? `✓ ${r}x` : `${r}x`}
-                    action={() => {
-                      setRate(r)
-                      controller.playbackRate = r
-                      appStore.updateSettings({ defaultPlaybackRate: r })
-                    }}
+                    action={() => applyRate(r)}
                   />
                 ))}
               </Menu>
@@ -851,7 +888,7 @@ export function PlayerView({
                     <Text tag="playback">播放</Text>
                   </Picker>
                 </Section>
-                {sheetTab === "danmaku" ? <DanmakuSettingsSection controller={controller} /> : null}
+                {sheetTab === "danmaku" ? <DanmakuSettingsSection controller={controller} comments={loadedComments} /> : null}
                 {sheetTab === "playback" ? (
                   <>
                     <Section header={<Text>声音</Text>}>
@@ -870,6 +907,13 @@ export function PlayerView({
                           </Text>
                         ))}
                       </Picker>
+                      <HStack spacing={8}>
+                        <Text font={13}>倍速微调</Text>
+                        <Spacer />
+                        <Button title="-0.05" controlSize="small" action={() => applyRate(rate - 0.05)} />
+                        <Text font={13} bold>{`${rate.toFixed(2)}x`}</Text>
+                        <Button title="+0.05" controlSize="small" action={() => applyRate(rate + 0.05)} />
+                      </HStack>
                       <Toggle
                         title="静音"
                         value={muted}
@@ -958,6 +1002,39 @@ export function PlayerView({
                           </Text>
                         ))}
                       </Picker>
+                      <Picker
+                        title="本剧片头"
+                        value={String(dramaSkip.introSeconds)}
+                        onChanged={(v: string) => appStore.setDramaSkip(drama.id, { introSeconds: Number(v) })}
+                      >
+                        {SKIP_PRESETS.map((value) => (
+                          <Text key={value} tag={String(value)}>
+                            {value === 0 ? "跟随全局" : `${value} 秒`}
+                          </Text>
+                        ))}
+                      </Picker>
+                      <Picker
+                        title="本剧片尾"
+                        value={String(dramaSkip.outroSeconds)}
+                        onChanged={(v: string) => appStore.setDramaSkip(drama.id, { outroSeconds: Number(v) })}
+                      >
+                        {SKIP_PRESETS.map((value) => (
+                          <Text key={value} tag={String(value)}>
+                            {value === 0 ? "跟随全局" : `${value} 秒`}
+                          </Text>
+                        ))}
+                      </Picker>
+                      {dramaSkip.introSeconds > 0 || dramaSkip.outroSeconds > 0 ? (
+                        <Button
+                          title="清除本剧跳过设置"
+                          controlSize="small"
+                          role="destructive"
+                          action={() => appStore.clearDramaSkip(drama.id)}
+                        />
+                      ) : null}
+                      <Text font={11} foregroundStyle="tertiaryLabel">
+                        本剧设置优先于全局；设为「跟随全局」时使用上方全局秒数。
+                      </Text>
                       <HStack spacing={8}>
                         <Text font={13}>睡眠定时</Text>
                         <Spacer />
