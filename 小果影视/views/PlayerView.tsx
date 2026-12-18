@@ -22,6 +22,12 @@ import {
   useState,
 } from "scripting"
 import { replaceDanmakuEmoji } from "../core/danmakuEmoji"
+import {
+  describeDanmuApiResult,
+  mapDanmuApiComments,
+  normalizeDanmuApiBaseUrl,
+  resolveDanmuApiComments,
+} from "../core/danmakuApi"
 import { moduleManager } from "../core/moduleManager"
 import { validateExternalHttpUrl } from "../core/security"
 import { appStore } from "../core/store"
@@ -192,6 +198,12 @@ export function PlayerView({
   const [rate, setRate] = useState(appStore.settings.defaultPlaybackRate || 1.0)
   const [danmakuOn, setDanmakuOn] = useState(appStore.settings.danmakuEnabled)
   const [loadedComments, setLoadedComments] = useState<DanmakuCommentItem[]>([])
+  const [apiLoading, setApiLoading] = useState(false)
+  const [apiMessage, setApiMessage] = useState<string | null>(null)
+  const danmakuSeqRef = useRef(0)
+  const danmakuLoadedChapterRef = useRef("")
+  const danmakuAttemptedChapterRef = useRef("")
+  const loadedCommentsRef = useRef<DanmakuCommentItem[]>([])
   const [dramaSkip, setDramaSkip] = useState<DramaSkipRange>(() => appStore.dramaSkipFor(drama.id))
   const [decodeMode, setDecodeMode] = useState<PlayerDecodeMode>(
     appStore.settings.playerDecodeMode || "hardware4k"
@@ -284,6 +296,105 @@ export function PlayerView({
     appStore.updateSettings({ defaultPlaybackRate: clamped })
   }
 
+  const loadDanmakuForEpisode = async (
+    chapter: Chapter,
+    idx: number,
+    options: { manual?: boolean; skipModule?: boolean; episodeId?: string; apiUrl?: string } = {}
+  ) => {
+    const seq = ++danmakuSeqRef.current
+    const manual = options.manual === true
+    const title = displayTitle(drama)
+    const episode = episodeNumberOf(chapter, idx + 1)
+    danmakuAttemptedChapterRef.current = chapter.id
+    if (manual) setApiMessage("正在请求弹幕 API…")
+
+    if (!options.skipModule && moduleManager.hasCapability(sourceId, "danmaku")) {
+      try {
+        const comments = await moduleManager.danmaku(sourceId, drama, chapter, idx + 1, chapters.length)
+        if (seq !== danmakuSeqRef.current || !mountedRef.current) return
+        if (comments.length > 0) {
+          // 原生弹幕只支持文本，将红果 [表情名] 映射为 Unicode emoji
+          const mapped: DanmakuCommentItem[] = comments.map((item) => ({
+            ...item,
+            text: replaceDanmakuEmoji(String(item.text ?? "")),
+          }))
+          loadedCommentsRef.current = mapped
+          setLoadedComments(mapped)
+          danmakuLoadedChapterRef.current = chapter.id
+          await controller.loadDanmaku(mapped).catch(() => {})
+          if (manual) {
+            controller.danmakuEnabled = true
+            setDanmakuOn(true)
+            appStore.updateSettings({ danmakuEnabled: true })
+            const msg = `已从站源模块加载弹幕 ${mapped.length} 条`
+            setApiMessage(msg)
+            setNoticeMsg(msg)
+          }
+          return
+        }
+      } catch (err) {
+        if (manual) {
+          setApiMessage(`站源模块弹幕加载失败：${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+    }
+
+    const rawApiUrl = options.apiUrl !== undefined ? options.apiUrl : appStore.settings.danmakuApiUrl || ""
+    const apiUrl = normalizeDanmuApiBaseUrl(rawApiUrl)
+    if (!apiUrl) {
+      if (manual) {
+        const msg = rawApiUrl.trim() ? "弹幕 API 地址无效" : "请先在弹幕设置中填写弹幕 API 地址"
+        setApiMessage(msg)
+        setNoticeMsg(msg)
+      }
+      return
+    }
+    if (!manual && appStore.settings.danmakuApiAutoLoad === false) return
+
+    setApiLoading(true)
+    if (!manual) setApiMessage(null)
+    try {
+      const result = await resolveDanmuApiComments(apiUrl, {
+        title,
+        episode,
+        episodeId: options.episodeId?.trim() || undefined,
+      })
+      if (seq !== danmakuSeqRef.current || !mountedRef.current) return
+      if (result.comments.length === 0) {
+        const msg = describeDanmuApiResult(result)
+        setApiMessage(msg)
+        if (manual) {
+          setNoticeMsg(msg)
+        } else {
+          appStore.addDiagnostic("info", "danmaku", `${title} 第 ${episode} 集：${msg}`)
+        }
+        return
+      }
+      const mapped = mapDanmuApiComments(result.comments)
+      loadedCommentsRef.current = mapped
+      setLoadedComments(mapped)
+      danmakuLoadedChapterRef.current = chapter.id
+      if (manual) {
+        controller.danmakuEnabled = true
+        setDanmakuOn(true)
+        appStore.updateSettings({ danmakuEnabled: true })
+      }
+      await controller.loadDanmaku(mapped).catch(() => {})
+      const msg = describeDanmuApiResult(result)
+      setApiMessage(msg)
+      if (manual) setNoticeMsg(msg)
+      appStore.addDiagnostic("info", "danmaku", `${title} 第 ${episode} 集：${msg}`)
+    } catch (err) {
+      if (seq !== danmakuSeqRef.current || !mountedRef.current) return
+      const msg = `弹幕 API 加载失败：${err instanceof Error ? err.message : String(err)}`
+      setApiMessage(msg)
+      if (manual) setNoticeMsg(msg)
+      appStore.addDiagnostic("warn", "danmaku", msg)
+    } finally {
+      if (seq === danmakuSeqRef.current) setApiLoading(false)
+    }
+  }
+
   const applyLoopMode = async () => {
     try {
       if (loopSingle && controller.duration && controller.duration > 1) {
@@ -318,6 +429,7 @@ export function PlayerView({
       if (!files || files.length === 0) return
       const path = files[0]
       await controller.loadSubtitleFile(path)
+      controller.subtitlesEnabled = true
       setExternalSubtitleName(path.split("/").pop() || "外挂字幕")
       setNoticeMsg("外挂字幕已加载")
     } catch (err) {
@@ -462,10 +574,15 @@ export function PlayerView({
       setErrorMsg(`播放异常: ${msg}${detail}`)
       appStore.addDiagnostic("error", sourceId, `播放器错误: ${msg}${detail}`)
     })
+    const offTracks = controller.on("tracks", (value) => {
+      if (!mountedRef.current) return
+      setTracks(value.tracks)
+    })
     return () => {
       offEnded()
       offTime()
       offErr()
+      offTracks()
     }
   }, [currentIndex, chapters.length, drama.id])
 
@@ -542,6 +659,12 @@ export function PlayerView({
       setLoginRequired(false)
       setMediaSummary("")
       setLoadedComments([])
+      loadedCommentsRef.current = []
+      danmakuLoadedChapterRef.current = ""
+      danmakuAttemptedChapterRef.current = ""
+      danmakuSeqRef.current += 1
+      setApiMessage(null)
+      setApiLoading(false)
       streamProxy.releaseSession(proxyTokenRef.current)
       proxyTokenRef.current = null
       try {
@@ -657,27 +780,16 @@ export function PlayerView({
         controller.danmakuEnabled = danmakuOn
         applyPlaybackSettings()
         applyDanmakuSettings(controller)
-        if (danmakuOn && moduleManager.hasCapability(sourceId, "danmaku")) {
-          moduleManager
-            .danmaku(sourceId, drama, currentChapter, currentIndex + 1, chapters.length)
-            .then((comments) => {
-              if (!cancelled && comments.length > 0) {
-                // 原生弹幕只支持文本，将红果 [表情名] 映射为 Unicode emoji
-                const mapped: DanmakuCommentItem[] = comments.map((item) => ({
-                  ...item,
-                  text: replaceDanmakuEmoji(String(item.text ?? "")),
-                }))
-                setLoadedComments(mapped)
-                void controller.loadDanmaku(mapped)
-              }
-            })
-            .catch(() => {})
+        if (danmakuOn) {
+          void loadDanmakuForEpisode(currentChapter, currentIndex, { manual: false })
         }
 
         await controller.play()
         await applyLoopMode()
         setSubtitleDelay(0)
         controller.subtitleDelay = 0
+        controller.subtitlesEnabled = true
+        controller.clearSubtitles()
         setExternalSubtitleName(null)
         void refreshTracks()
         saveProgress(currentChapter, currentIndex, startAt, controller.duration || 0)
@@ -763,6 +875,9 @@ export function PlayerView({
                   setDanmakuOn(next)
                   controller.danmakuEnabled = next
                   appStore.updateSettings({ danmakuEnabled: next })
+                  if (next && currentChapter && danmakuAttemptedChapterRef.current !== currentChapter.id) {
+                    void loadDanmakuForEpisode(currentChapter, currentIndex, { manual: false })
+                  }
                 }}
               />
               <Button
@@ -771,6 +886,19 @@ export function PlayerView({
                 action={() => {
                   setSheetTab("danmaku")
                   setShowEpisodesSheet(true)
+                }}
+              />
+              <Button
+                title={apiLoading ? "弹幕 API 加载中…" : "从弹幕 API 加载"}
+                systemImage="arrow.down.circle"
+                disabled={apiLoading || !currentChapter}
+                action={() => {
+                  if (!currentChapter) return
+                  void loadDanmakuForEpisode(currentChapter, currentIndex, {
+                    manual: true,
+                    skipModule: true,
+                    apiUrl: appStore.settings.danmakuApiUrl,
+                  })
                 }}
               />
               {tracks.some((t) => t.kind === "audio") ? (
@@ -797,7 +925,13 @@ export function PlayerView({
                 <Button
                   title="关闭字幕"
                   action={() => {
-                    void controller.selectSubtitleTrack(null).then(() => refreshTracks()).catch(() => {})
+                    controller.subtitlesEnabled = false
+                    void controller
+                      .selectSubtitleTrack(null)
+                      .then(() => refreshTracks())
+                      .catch((err) =>
+                        setNoticeMsg(`关闭字幕失败: ${err instanceof Error ? err.message : String(err)}`)
+                      )
                   }}
                 />
                 {tracks
@@ -807,6 +941,7 @@ export function PlayerView({
                       key={track.id}
                       title={`${track.selected ? "✓ " : ""}${track.name || track.language || track.codec || track.id}`}
                       action={() => {
+                        controller.subtitlesEnabled = true
                         void controller
                           .selectSubtitleTrack(track.id)
                           .then(() => refreshTracks())
@@ -848,7 +983,11 @@ export function PlayerView({
                 title="画中画"
                 systemImage="pip.enter"
                 action={() => {
-                  void controller.startPictureInPicture().catch(() => {})
+                  void controller
+                    .startPictureInPicture()
+                    .catch((err) =>
+                      setNoticeMsg(`画中画不可用: ${err instanceof Error ? err.message : String(err)}`)
+                    )
                 }}
               />
             </Menu>
@@ -888,7 +1027,28 @@ export function PlayerView({
                     <Text tag="playback">播放</Text>
                   </Picker>
                 </Section>
-                {sheetTab === "danmaku" ? <DanmakuSettingsSection controller={controller} comments={loadedComments} /> : null}
+                {sheetTab === "danmaku" ? (
+                  <DanmakuSettingsSection
+                    controller={controller}
+                    comments={loadedComments}
+                    apiState={{
+                      loading: apiLoading,
+                      message: apiMessage,
+                      onLoadFromApi: (episodeId, apiUrl) => {
+                        if (!currentChapter) {
+                          setApiMessage("当前没有可加载弹幕的分集")
+                          return
+                        }
+                        void loadDanmakuForEpisode(currentChapter, currentIndex, {
+                          manual: true,
+                          skipModule: true,
+                          episodeId,
+                          apiUrl,
+                        })
+                      },
+                    }}
+                  />
+                ) : null}
                 {sheetTab === "playback" ? (
                   <>
                     <Section header={<Text>声音</Text>}>

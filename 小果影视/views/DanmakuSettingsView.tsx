@@ -12,6 +12,7 @@ import {
   useEffect,
   useState,
 } from "scripting"
+import { normalizeDanmuApiBaseUrl } from "../core/danmakuApi"
 import { appStore } from "../core/store"
 import type { AppSettings, DanmakuCommentItem } from "../core/types"
 
@@ -78,20 +79,53 @@ export function applyDanmakuSettings(controller: VideoPlaybackController): void 
   controller.setDanmakuStyle({ speed, area, blockedWords: words })
 }
 
+export interface DanmakuApiSectionState {
+  loading: boolean
+  message: string | null
+  onLoadFromApi?: (episodeId: string, apiUrl: string) => void
+}
+
 /** 弹幕设置分组，可复用于设置页与播放器弹层 */
 export function DanmakuSettingsSection({
   controller,
   comments,
+  apiState,
 }: {
   controller?: VideoPlaybackController
   comments?: DanmakuCommentItem[]
+  apiState?: DanmakuApiSectionState
 }) {
   const [settings, setSettings] = useState<AppSettings>(appStore.settings)
   const [newWord, setNewWord] = useState("")
+  const [apiUrl, setApiUrl] = useState(() => appStore.settings.danmakuApiUrl || "")
+  const [episodeId, setEpisodeId] = useState("")
+  const [apiHint, setApiHint] = useState<string | null>(null)
 
   useEffect(() => {
     return appStore.subscribe(() => setSettings(appStore.settings))
   }, [])
+
+  useEffect(() => {
+    setApiUrl(appStore.settings.danmakuApiUrl || "")
+  }, [settings.danmakuApiUrl])
+
+  const saveApiUrl = () => {
+    const raw = apiUrl.trim()
+    if (!raw) {
+      appStore.updateSettings({ danmakuApiUrl: "" })
+      setApiUrl("")
+      setApiHint("已清空弹幕 API 地址（不会自动请求）")
+      return
+    }
+    const normalized = normalizeDanmuApiBaseUrl(raw)
+    if (!normalized) {
+      setApiHint("弹幕 API 地址无效（需为 http/https 地址）")
+      return
+    }
+    appStore.updateSettings({ danmakuApiUrl: normalized })
+    setApiUrl(normalized)
+    setApiHint("弹幕 API 地址已保存")
+  }
 
   const update = (patch: Partial<AppSettings>) => {
     appStore.updateSettings(patch)
@@ -215,6 +249,62 @@ export function DanmakuSettingsSection({
             </VStack>
           </ScrollView>
         )}
+      </Section>
+
+      <Section
+        header={<Text>弹幕 API（danmu_api）</Text>}
+        footer={
+          <VStack alignment="leading" spacing={2}>
+            <Text>使用自建或第三方 danmu_api 服务按剧名/分集匹配弹幕；站源模块无弹幕时会自动尝试，也可手动指定分集 ID。</Text>
+            {apiHint ? <Text foregroundStyle="systemOrange">{apiHint}</Text> : null}
+            {apiState?.loading ? <Text>正在请求弹幕 API…</Text> : null}
+            {apiState?.message ? <Text>{apiState.message}</Text> : null}
+          </VStack>
+        }
+      >
+        <TextField
+          title="API 地址"
+          prompt="https://example.com/dm"
+          value={apiUrl}
+          onChanged={setApiUrl}
+          keyboardType="URL"
+          textInputAutocapitalization="never"
+          autocorrectionDisabled
+          onSubmit={saveApiUrl}
+        />
+        <HStack spacing={8}>
+          <Button title="保存地址" controlSize="small" buttonStyle="bordered" action={saveApiUrl} />
+          <Text font={12} foregroundStyle="secondaryLabel" lineLimit={1}>
+            {normalizeDanmuApiBaseUrl(apiUrl) || "地址未填写/无效"}
+          </Text>
+        </HStack>
+        <Toggle
+          title="自动从弹幕 API 加载"
+          value={settings.danmakuApiAutoLoad !== false}
+          onChanged={(v) => update({ danmakuApiAutoLoad: v })}
+        />
+        {apiState?.onLoadFromApi ? (
+          <>
+            <TextField
+              title="分集 ID（可选）"
+              prompt="留空则按剧名/集数自动匹配"
+              value={episodeId}
+              onChanged={setEpisodeId}
+              autocorrectionDisabled
+              textInputAutocapitalization="never"
+            />
+            <Button
+              title={apiState.loading ? "加载中…" : "从弹幕 API 加载"}
+              systemImage="arrow.down.circle"
+              buttonStyle="bordered"
+              disabled={apiState.loading}
+              action={() => {
+                saveApiUrl()
+                apiState.onLoadFromApi?.(episodeId.trim(), apiUrl.trim())
+              }}
+            />
+          </>
+        ) : null}
       </Section>
     </>
   )

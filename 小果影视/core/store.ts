@@ -79,6 +79,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   danmakuArea: 1.0,
   danmakuBlockedWords: "",
   danmakuBlockEnabled: true,
+  danmakuApiUrl: "https://dm.199333.xyz/dm",
+  danmakuApiAutoLoad: true,
   incognitoMode: "off",
   filterHlsAds: true,
   playerDecodeMode: "hardware4k",
