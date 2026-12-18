@@ -191,10 +191,21 @@ export function SettingsView() {
           value={settings.playerDecodeMode}
           onChanged={(v: string) => appStore.updateSettings({ playerDecodeMode: v as PlayerDecodeMode })}
         >
-          <Text tag="hardware4k">优先硬解 4K (Native + Hardware)</Text>
+          <Text tag="hardware4k">优先硬解 4K（HLS 用系统）</Text>
           <Text tag="auto">智能自动 (Auto)</Text>
-          <Text tag="system">系统原生 (System)</Text>
+          <Text tag="system">系统原生 (System，失败回退)</Text>
         </Picker>
+        <Text font={11} foregroundStyle="tertiaryLabel">
+          HLS 流始终使用系统/自动后端（保留硬件解码且拖动更快）；在线 MP4/MOV 优先系统播放，失败自动回退原生。
+        </Text>
+        <Toggle
+          title="播放器手势控制"
+          value={settings.playerGestures === true}
+          onChanged={(v) => appStore.updateSettings({ playerGestures: v })}
+        />
+        <Text font={11} foregroundStyle="tertiaryLabel">
+          开启后支持双击快进快退、滑动跳转/亮度音量/长按 2 倍速；关闭后仍可点按画面显示控制层，避免与进度条/菜单抢手势。
+        </Text>
         <Picker
           title="默认倍速"
           value={settings.defaultPlaybackRate}

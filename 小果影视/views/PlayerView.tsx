@@ -29,6 +29,7 @@ import {
   resolveDanmuApiComments,
 } from "../core/danmakuApi"
 import { moduleManager } from "../core/moduleManager"
+import { playbackAttemptOrder } from "../core/playback"
 import { validateExternalHttpUrl } from "../core/security"
 import { appStore } from "../core/store"
 import { streamProxy } from "../core/streamProxy"
@@ -61,6 +62,7 @@ const DECODE_MODE_LABELS: Record<PlayerDecodeMode, string> = {
   auto: "智能自动",
   system: "系统原生",
 }
+
 
 function formatMediaSummary(info: VideoPlaybackInfo): string {
   const videoTrack = info.tracks?.find((t) => t.kind === "video")
@@ -220,6 +222,7 @@ export function PlayerView({
   const [zoom, setZoom] = useState(appStore.settings.playerZoom ?? 1)
   const [loopSingle, setLoopSingle] = useState(appStore.settings.loopSingle ?? false)
   const [backgroundAudio, setBackgroundAudio] = useState(appStore.settings.backgroundAudio ?? false)
+  const [playerGestures, setPlayerGestures] = useState(appStore.settings.playerGestures === true)
   const [tracks, setTracks] = useState<readonly VideoPlaybackTrack[]>([])
   const [subtitleDelay, setSubtitleDelay] = useState(0)
   const [externalSubtitleName, setExternalSubtitleName] = useState<string | null>(null)
@@ -234,6 +237,7 @@ export function PlayerView({
   const controller = useMemo(() => new VideoPlaybackController(), [])
   const proxyTokenRef = useRef<string | null>(null)
   const mountedRef = useRef(true)
+  const openingRef = useRef(false)
   const lastSavedRef = useRef(0)
   const manualVariantRef = useRef<number | null>(null)
   const resolvedCacheRef = useRef<{ chapterId: string; candidates: MediaResult[] } | null>(null)
@@ -260,6 +264,9 @@ export function PlayerView({
   const dramaTitle = displayTitle(drama)
   const latestEpisodeRef = useRef({ chapter: currentChapter, index: currentIndex })
   latestEpisodeRef.current = { chapter: currentChapter, index: currentIndex }
+  const rateOptions = PLAYBACK_RATES.includes(rate)
+    ? PLAYBACK_RATES
+    : Array.from(new Set([...PLAYBACK_RATES, rate])).sort((a, b) => a - b)
 
   const saveProgress = (chap: Chapter, idx: number, pos: number, dur: number) => {
     const cleanPos = Number.isFinite(pos) ? Math.max(0, pos) : 0
@@ -571,18 +578,40 @@ export function PlayerView({
       if (re?.byteOffset !== undefined) detailParts.push(`offset=${re.byteOffset}`)
       if (re?.line) detailParts.push(re.line)
       const detail = detailParts.length > 0 ? ` [${detailParts.join(", ")}]` : ""
-      setErrorMsg(`播放异常: ${msg}${detail}`)
       appStore.addDiagnostic("error", sourceId, `播放器错误: ${msg}${detail}`)
+      // 起播/回退期间的错误由打开流程处理，不替换播放器界面
+      if (openingRef.current) return
+      setNoticeMsg(`播放异常: ${msg}${detail}`)
     })
     const offTracks = controller.on("tracks", (value) => {
       if (!mountedRef.current) return
       setTracks(value.tracks)
+    })
+    const offSeeked = controller.on("seeked", (snapshot) => {
+      if (!mountedRef.current) return
+      const pos = snapshot.position || 0
+      // 用户主动拖动/快进后不再被片头/片尾跳过逻辑强行拉走
+      skipRef.current.introDone = true
+      const dur = snapshot.duration || controller.duration || 0
+      const range = appStore.dramaSkipFor(drama.id)
+      const outro = range.outroSeconds > 0 ? range.outroSeconds : appStore.settings.skipOutroSec || 0
+      if (outro > 0 && dur > outro + 60 && pos >= dur - outro) {
+        skipRef.current.outroDone = true
+      }
+    })
+    const offState = controller.on("state", (snapshot) => {
+      if (!mountedRef.current) return
+      if (snapshot.state === "playing" || snapshot.state === "ready") {
+        setErrorMsg((prev) => (prev ? null : prev))
+      }
     })
     return () => {
       offEnded()
       offTime()
       offErr()
       offTracks()
+      offSeeked()
+      offState()
     }
   }, [currentIndex, chapters.length, drama.id])
 
@@ -598,54 +627,66 @@ export function PlayerView({
         preferredForwardBufferDuration: 4,
         maxBufferDuration: 45,
       }
-      if (decodeMode === "hardware4k") {
-        try {
-          return await controller.open(playUrl, {
+      const hasHeaders = !!headers && Object.keys(headers).length > 0
+      type Attempt = { label: string; run: () => Promise<VideoPlaybackInfo> }
+      const nativeHardware: Attempt = {
+        label: "native+hardware",
+        run: () =>
+          controller.open(playUrl, {
             backend: "native",
             decoder: "hardware",
             headers,
             startTime: startAt,
             buffering,
-          })
+          }),
+      }
+      const auto: Attempt = {
+        label: "auto",
+        run: () =>
+          controller.open(playUrl, {
+            backend: "auto",
+            decoder: "auto",
+            headers,
+            startTime: startAt,
+            buffering,
+          }),
+      }
+      const system: Attempt = {
+        label: "system",
+        run: () =>
+          controller.open(playUrl, {
+            backend: "system",
+            startTime: startAt,
+            buffering,
+          }),
+      }
+
+      const byKind: Record<"nativeHardware" | "auto" | "system", Attempt> = {
+        nativeHardware,
+        auto,
+        system,
+      }
+      const attempts: Attempt[] = playbackAttemptOrder(decodeMode, playUrl, hasHeaders).map(
+        (kind) => byKind[kind]
+      )
+
+      let lastErr: unknown = null
+      for (let i = 0; i < attempts.length; i++) {
+        const attempt = attempts[i]
+        try {
+          return await attempt.run()
         } catch (err) {
+          lastErr = err
+          const next = attempts[i + 1]
           const stackLine = err instanceof Error && err.stack ? (err.stack.split("\n")[1] || "").trim() : ""
           appStore.addDiagnostic(
             "warn",
             sourceId,
-            `native+hardware 打开失败，自动回退 auto 模式: ${err instanceof Error ? err.message : String(err)}${stackLine ? ` @ ${stackLine}` : ""}`
+            `${attempt.label} 打开失败${next ? `，回退 ${next.label}` : ""}: ${err instanceof Error ? err.message : String(err)}${stackLine ? ` @ ${stackLine}` : ""}`
           )
-          return await controller.open(playUrl, {
-            backend: "auto",
-            decoder: "auto",
-            headers,
-            startTime: startAt,
-            buffering,
-          })
         }
       }
-      if (decodeMode === "system") {
-        if (headers && Object.keys(headers).length > 0) {
-          return await controller.open(playUrl, {
-            backend: "auto",
-            decoder: "auto",
-            headers,
-            startTime: startAt,
-            buffering,
-          })
-        }
-        return await controller.open(playUrl, {
-          backend: "system",
-          startTime: startAt,
-          buffering,
-        })
-      }
-      return await controller.open(playUrl, {
-        backend: "auto",
-        decoder: "auto",
-        headers,
-        startTime: startAt,
-        buffering,
-      })
+      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || "所有播放后端均无法打开"))
     }
 
     async function loadEpisode() {
@@ -656,8 +697,10 @@ export function PlayerView({
       }
       setLoading(true)
       setErrorMsg(null)
+      setNoticeMsg(null)
       setLoginRequired(false)
       setMediaSummary("")
+      skipRef.current = { chapterId: currentChapter.id, introDone: false, outroDone: false }
       setLoadedComments([])
       loadedCommentsRef.current = []
       danmakuLoadedChapterRef.current = ""
@@ -726,6 +769,8 @@ export function PlayerView({
         }
 
         const startAt = currentIndex === initialIndex && initialPositionSec > 3 ? initialPositionSec : 0
+        // 从历史进度续播时不自动跳过片头
+        if (startAt > 0) skipRef.current.introDone = true
         let openedInfo: VideoPlaybackInfo | null = null
         let openedIdx = 0
         let lastErr: unknown = null
@@ -748,7 +793,13 @@ export function PlayerView({
               playUrl = proxied.url
               headers = undefined
             }
-            const info = await openWithConfiguredDecoder(playUrl, headers, startAt)
+            let info: VideoPlaybackInfo
+            openingRef.current = true
+            try {
+              info = await openWithConfiguredDecoder(playUrl, headers, startAt)
+            } finally {
+              openingRef.current = false
+            }
             if (cancelled) {
               streamProxy.releaseSession(candidateToken)
               return
@@ -773,6 +824,7 @@ export function PlayerView({
           throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || "所有线路均无法播放"))
         }
 
+        setErrorMsg(null)
         setActiveVariantIdx(openedIdx)
         const summary = formatMediaSummary(openedInfo)
         setMediaSummary(candidates.length > 1 ? `线路 ${openedIdx + 1}/${candidates.length}${summary ? ` · ${summary}` : ""}` : summary)
@@ -822,7 +874,7 @@ export function PlayerView({
         navigationTitle={`${dramaTitle} · ${currentChapter?.title || ""}`}
         navigationBarTitleDisplayMode="inline"
         toolbar={{
-          cancellationAction: (
+          topBarLeading: (
             <Button
               title="关闭"
               action={() => {
@@ -830,43 +882,8 @@ export function PlayerView({
               }}
             />
           ),
-          primaryAction: (
+          topBarTrailing: (
             <Menu title="更多" systemImage="ellipsis.circle">
-              {variants.length > 1 ? (
-                <Menu title={`线路 (${activeVariantIdx + 1}/${variants.length})`} systemImage="antenna.radiowaves.left.and.right">
-                  {variants.map((v, idx) => (
-                    <Button
-                      key={`${idx}_${v.url}`}
-                      title={idx === activeVariantIdx ? `✓ ${variantLabel(v, idx)}` : variantLabel(v, idx)}
-                      action={() => {
-                        manualVariantRef.current = idx
-                        setReloadNonce((n) => n + 1)
-                      }}
-                    />
-                  ))}
-                </Menu>
-              ) : null}
-              <Menu title={`解码：${DECODE_MODE_LABELS[decodeMode]}`} systemImage="cpu">
-                {(["hardware4k", "auto", "system"] as PlayerDecodeMode[]).map((mode) => (
-                  <Button
-                    key={mode}
-                    title={mode === decodeMode ? `✓ ${DECODE_MODE_LABELS[mode]}` : DECODE_MODE_LABELS[mode]}
-                    action={() => {
-                      setDecodeMode(mode)
-                      appStore.updateSettings({ playerDecodeMode: mode })
-                    }}
-                  />
-                ))}
-              </Menu>
-              <Menu title={`倍速 ${rate}x`} systemImage="speedometer">
-                {PLAYBACK_RATES.map((r) => (
-                  <Button
-                    key={r}
-                    title={r === rate ? `✓ ${r}x` : `${r}x`}
-                    action={() => applyRate(r)}
-                  />
-                ))}
-              </Menu>
               <Button
                 title={danmakuOn ? "关闭弹幕" : "开启弹幕"}
                 systemImage={danmakuOn ? "captions.bubble.fill" : "captions.bubble"}
@@ -901,81 +918,41 @@ export function PlayerView({
                   })
                 }}
               />
-              {tracks.some((t) => t.kind === "audio") ? (
-                <Menu title="音轨" systemImage="waveform">
-                  {tracks
-                    .filter((t) => t.kind === "audio")
-                    .map((track) => (
-                      <Button
-                        key={track.id}
-                        title={`${track.selected ? "✓ " : ""}${track.name || track.language || track.codec || track.id}`}
-                        action={() => {
-                          void controller
-                            .selectAudioTrack(track.id)
-                            .then(() => refreshTracks())
-                            .catch((err) =>
-                              setNoticeMsg(`切换音轨失败: ${err instanceof Error ? err.message : String(err)}`)
-                            )
-                        }}
-                      />
-                    ))}
-                </Menu>
-              ) : null}
-              <Menu title="字幕" systemImage="captions.bubble">
-                <Button
-                  title="关闭字幕"
-                  action={() => {
-                    controller.subtitlesEnabled = false
-                    void controller
-                      .selectSubtitleTrack(null)
-                      .then(() => refreshTracks())
-                      .catch((err) =>
-                        setNoticeMsg(`关闭字幕失败: ${err instanceof Error ? err.message : String(err)}`)
-                      )
-                  }}
-                />
-                {tracks
-                  .filter((t) => t.kind === "subtitle")
-                  .map((track) => (
-                    <Button
-                      key={track.id}
-                      title={`${track.selected ? "✓ " : ""}${track.name || track.language || track.codec || track.id}`}
-                      action={() => {
-                        controller.subtitlesEnabled = true
-                        void controller
-                          .selectSubtitleTrack(track.id)
-                          .then(() => refreshTracks())
-                          .catch((err) =>
-                            setNoticeMsg(`切换字幕失败: ${err instanceof Error ? err.message : String(err)}`)
-                          )
-                      }}
-                    />
-                  ))}
-                <Button title="加载外挂字幕…" systemImage="doc.text" action={() => void pickExternalSubtitle()} />
-                <Button
-                  title="字幕延迟 -0.5s"
-                  action={() => {
-                    const next = Math.max(subtitleDelay - 0.5, -30)
-                    setSubtitleDelay(next)
-                    controller.subtitleDelay = next
-                  }}
-                />
-                <Button
-                  title="字幕延迟 +0.5s"
-                  action={() => {
-                    const next = Math.min(subtitleDelay + 0.5, 30)
-                    setSubtitleDelay(next)
-                    controller.subtitleDelay = next
-                  }}
-                />
-                <Button title="清除外挂字幕" action={() => { controller.clearSubtitles(); setExternalSubtitleName(null) }} />
-              </Menu>
               <Button
                 title="播放设置"
                 systemImage="slider.horizontal.3"
                 action={() => {
                   setSheetTab("playback")
                   setShowEpisodesSheet(true)
+                }}
+              />
+              {variants.length > 1 ? (
+                <Button
+                  title={`下一线路（${activeVariantIdx + 1}/${variants.length}）`}
+                  systemImage="antenna.radiowaves.left.and.right"
+                  action={() => {
+                    manualVariantRef.current = (activeVariantIdx + 1) % variants.length
+                    setReloadNonce((n) => n + 1)
+                  }}
+                />
+              ) : null}
+              <Button
+                title={`切换解码（当前：${DECODE_MODE_LABELS[decodeMode]}）`}
+                systemImage="cpu"
+                action={() => {
+                  const order: PlayerDecodeMode[] = ["hardware4k", "auto", "system"]
+                  const next = order[(order.indexOf(decodeMode) + 1) % order.length]
+                  setDecodeMode(next)
+                  appStore.updateSettings({ playerDecodeMode: next })
+                }}
+              />
+              <Button
+                title={`切换倍速（当前 ${rate}x）`}
+                systemImage="speedometer"
+                action={() => {
+                  const idx = PLAYBACK_RATES.findIndex((r) => r >= rate - 0.001)
+                  const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length]
+                  applyRate(next)
                 }}
               />
               <Button title="截图" systemImage="camera" action={() => void captureSnapshot()} />
@@ -1051,6 +1028,41 @@ export function PlayerView({
                 ) : null}
                 {sheetTab === "playback" ? (
                   <>
+                    <Section header={<Text>线路与解码</Text>}>
+                      {variants.length > 1 ? (
+                        variants.map((v, idx) => (
+                          <Button
+                            key={`${idx}_${v.url}`}
+                            title={`${idx === activeVariantIdx ? "✓ " : ""}${variantLabel(v, idx)}`}
+                            action={() => {
+                              manualVariantRef.current = idx
+                              setShowEpisodesSheet(false)
+                              setReloadNonce((n) => n + 1)
+                            }}
+                          />
+                        ))
+                      ) : (
+                        <Text font={12} foregroundStyle="secondaryLabel">
+                          当前仅 1 条线路
+                        </Text>
+                      )}
+                      <Picker
+                        title="视频解码引擎"
+                        value={decodeMode}
+                        onChanged={(v: string) => {
+                          const next = v as PlayerDecodeMode
+                          setDecodeMode(next)
+                          appStore.updateSettings({ playerDecodeMode: next })
+                        }}
+                      >
+                        <Text tag="hardware4k">优先硬解 4K（HLS 用系统）</Text>
+                        <Text tag="auto">智能自动 (Auto)</Text>
+                        <Text tag="system">系统原生 (System，失败回退)</Text>
+                      </Picker>
+                      <Text font={11} foregroundStyle="tertiaryLabel">
+                        HLS 流自动使用系统/自动后端；在线 MP4/MOV 优先系统播放（拖动响应更快），失败自动回退。
+                      </Text>
+                    </Section>
                     <Section header={<Text>声音</Text>}>
                       <Picker
                         title="音量"
@@ -1064,6 +1076,17 @@ export function PlayerView({
                         {VOLUME_PRESETS.map((value) => (
                           <Text key={value} tag={String(value)}>
                             {`${Math.round(value * 100)}%`}
+                          </Text>
+                        ))}
+                      </Picker>
+                      <Picker
+                        title="倍速"
+                        value={String(rate)}
+                        onChanged={(v: string) => applyRate(Number(v))}
+                      >
+                        {rateOptions.map((r) => (
+                          <Text key={r} tag={String(r)}>
+                            {r === 1 ? "1x（默认）" : `${r}x`}
                           </Text>
                         ))}
                       </Picker>
@@ -1138,6 +1161,17 @@ export function PlayerView({
                           appStore.updateSettings({ loopSingle: v })
                         }}
                       />
+                      <Toggle
+                        title="播放器手势控制"
+                        value={playerGestures}
+                        onChanged={(v) => {
+                          setPlayerGestures(v)
+                          appStore.updateSettings({ playerGestures: v })
+                        }}
+                      />
+                      <Text font={11} foregroundStyle="tertiaryLabel">
+                        关闭后仍可点按画面显示控制层，避免手势与进度条/菜单抢触摸；开启后支持双击快进、滑动跳转与亮度/音量调节。
+                      </Text>
                     </Section>
                     <Section header={<Text>跳过与定时</Text>}>
                       <Picker
@@ -1216,7 +1250,56 @@ export function PlayerView({
                         ))}
                       </HStack>
                     </Section>
-                    <Section header={<Text>字幕</Text>}>
+                    <Section header={<Text>音轨与字幕轨道</Text>}>
+                      {tracks.filter((t) => t.kind === "audio").map((track) => (
+                        <Button
+                          key={`audio_${track.id}`}
+                          title={`${track.selected ? "✓ " : ""}音轨：${track.name || track.language || track.codec || track.id}`}
+                          action={() => {
+                            void controller
+                              .selectAudioTrack(track.id)
+                              .then(() => refreshTracks())
+                              .catch((err) =>
+                                setNoticeMsg(`切换音轨失败: ${err instanceof Error ? err.message : String(err)}`)
+                              )
+                          }}
+                        />
+                      ))}
+                      {tracks.filter((t) => t.kind === "subtitle").map((track) => (
+                        <Button
+                          key={`sub_${track.id}`}
+                          title={`${track.selected ? "✓ " : ""}字幕：${track.name || track.language || track.codec || track.id}`}
+                          action={() => {
+                            controller.subtitlesEnabled = true
+                            void controller
+                              .selectSubtitleTrack(track.id)
+                              .then(() => refreshTracks())
+                              .catch((err) =>
+                                setNoticeMsg(`切换字幕失败: ${err instanceof Error ? err.message : String(err)}`)
+                              )
+                          }}
+                        />
+                      ))}
+                      <Button
+                        title="关闭字幕"
+                        action={() => {
+                          controller.subtitlesEnabled = false
+                          void controller
+                            .selectSubtitleTrack(null)
+                            .then(() => refreshTracks())
+                            .catch((err) =>
+                              setNoticeMsg(`关闭字幕失败: ${err instanceof Error ? err.message : String(err)}`)
+                            )
+                        }}
+                      />
+                      {tracks.filter((t) => t.kind === "audio").length === 0 &&
+                      tracks.filter((t) => t.kind === "subtitle").length === 0 ? (
+                        <Text font={12} foregroundStyle="secondaryLabel">
+                          当前媒体未检测到内嵌音轨/字幕轨道
+                        </Text>
+                      ) : null}
+                    </Section>
+                    <Section header={<Text>外挂字幕</Text>}>
                       <Text font={12} foregroundStyle="secondaryLabel">
                         {externalSubtitleName ? `外挂字幕: ${externalSubtitleName}` : "未加载外挂字幕"}
                       </Text>
@@ -1232,6 +1315,26 @@ export function PlayerView({
                           action={() => {
                             controller.clearSubtitles()
                             setExternalSubtitleName(null)
+                          }}
+                        />
+                      </HStack>
+                      <HStack spacing={10}>
+                        <Button
+                          title="字幕延迟 -0.5s"
+                          controlSize="small"
+                          action={() => {
+                            const next = Math.max(subtitleDelay - 0.5, -30)
+                            setSubtitleDelay(next)
+                            controller.subtitleDelay = next
+                          }}
+                        />
+                        <Button
+                          title="字幕延迟 +0.5s"
+                          controlSize="small"
+                          action={() => {
+                            const next = Math.min(subtitleDelay + 0.5, 30)
+                            setSubtitleDelay(next)
+                            controller.subtitleDelay = next
                           }}
                         />
                       </HStack>
@@ -1338,7 +1441,7 @@ export function PlayerView({
               controller={controller}
               title={currentChapter?.title || dramaTitle}
               language="zh"
-              gestures={true}
+              gestures={playerGestures}
               showFullscreenButton={true}
               videoGravity={gravity}
               mirrored={mirrored}
@@ -1409,7 +1512,18 @@ export function PlayerView({
           <Button
             title={`选集 (${currentIndex + 1}/${chapters.length})`}
             systemImage="list.bullet"
-            action={() => setShowEpisodesSheet(true)}
+            action={() => {
+              setSheetTab("episodes")
+              setShowEpisodesSheet(true)
+            }}
+          />
+          <Button
+            title="设置"
+            systemImage="slider.horizontal.3"
+            action={() => {
+              setSheetTab("playback")
+              setShowEpisodesSheet(true)
+            }}
           />
           {liveRanges ? (
             <Button

@@ -84,6 +84,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   incognitoMode: "off",
   filterHlsAds: true,
   playerDecodeMode: "hardware4k",
+  playerGestures: false,
   playerVolume: 1,
   playerMuted: false,
   videoGravity: "resizeAspect",

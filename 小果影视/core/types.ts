@@ -273,6 +273,7 @@ export interface AppSettings {
   incognitoMode: IncognitoMode
   filterHlsAds: boolean
   playerDecodeMode: PlayerDecodeMode
+  playerGestures: boolean
   playerVolume: number
   playerMuted: boolean
   videoGravity: VideoGravityMode
