@@ -309,6 +309,14 @@ export function ExploreView() {
                 <Text font={14} foregroundStyle="secondaryLabel">
                   当前分类暂无剧集
                 </Text>
+                <Text font={12} foregroundStyle="tertiaryLabel" multilineTextAlignment="center">
+                  若所有分类均为空，站源可能已失效、清空或更换域名
+                </Text>
+                <NavigationLink destination={<ModulesView />}>
+                  <Text font={13} foregroundStyle="systemBlue" bold>
+                    管理站源模块
+                  </Text>
+                </NavigationLink>
               </VStack>
             ) : null}
 
