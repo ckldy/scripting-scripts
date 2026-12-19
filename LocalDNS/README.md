@@ -1,10 +1,17 @@
 # LocalDNS for Scripting App
 
-> **当前版本**：`v1.15.47 (Build 20261217)`  
+> **当前版本**：`v1.15.48 (Build 20261219)`  
 > **移植作者**：`vcncv`  
 > **上游开源**：[yyhoworks/LocalDNS](https://github.com/yyhoworks/LocalDNS)（对齐 UI `2026.11.21.1` / 内核 `FJMOS`）
 
 将 [yyhoworks/LocalDNS](https://github.com/yyhoworks/LocalDNS)（Rust DNS 核心 + 双皮肤 Web 控制台）完整转换为适配 **iOS Scripting App** 的本地高性能 DNS 服务与安全管理系统。
+
+### v1.15.48 修复位置后台保活不生效
+- **根因**：`guardian.ts` 全程无参调用 `BackgroundKeeper.keepAlive()`（默认 `audio`，从未请求 `location`），且巡检用 App 级音频字段 `status / isActive` 判定活性；选了位置模式时音频为 idle，每 6 秒被误判失活并重新以默认 `audio` 申请，把脚本的位置保活请求切走，后台仍被挂起/终止；
+- **修复**：活性判定改为按本脚本 `requestedMode` + `activeModes` + `modeStates[资源].status`；新增保活模式 `audio / location / audioAndLocation`（Storage 键 `localdns_keepalive_mode`），未在 LocalDNS 内显式选择时自动采用宿主当前 `requestedMode`，避免启动时覆盖宿主选择；
+- **定位权限**：位置模式在 App 前台调用 `Location.startUpdatingLocation({ requestAlwaysAuthorization: true })`，权限非「始终」或 `keepAlive` 失败时把原因写入状态接口与界面提示；停止/暂停时释放 keepAlive 请求与定位流；
+- **界面与状态**：原生服务状态区新增「后台保活模式」选择器（音频 / 位置 / 音频 + 位置）与异常提示；`/api/v1/guardian/status` 新增 `keepAliveMode / requestedMode / activeModes / modeStates / locationAuthorization`；Web 守护徽章同步显示模式与失败原因；
+- **限制**：iOS 在极端内存压力下仍可能挂起/终止 App，脚本层无法 100% 保证常驻；位置权限需在 系统设置 → 隐私与安全性 → 定位服务 → Scripting 选择「始终」。
 
 ### v1.15.47 Egern 第三批：widgets 小组件
 - 解析模块 `widgets`（name / script_name / env）并落库 `module_widgets`；新增 `app_modules.module_env` 列保存模块级 env，转换脚本发布时按**模块 > 小组件 > 脚本**合并；

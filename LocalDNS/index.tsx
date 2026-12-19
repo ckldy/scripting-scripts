@@ -9,6 +9,7 @@ import {
   Text,
   Button,
   Toggle,
+  Picker,
   TextField,
   Spacer,
   Image,
@@ -27,7 +28,8 @@ import { DiversionEngine } from './src/diversion';
 import { DnsResolver, cleanDomain } from './src/resolver';
 import { parseDnsPacket, serializeDnsPacket } from './src/dns-packet';
 import type { DnsPacket } from './src/types';
-import { ProcessGuardian } from './src/guardian';
+import { ProcessGuardian, keepAliveModeLabel } from './src/guardian';
+import type { KeepAliveMode } from './src/guardian';
 import { showUpdateNoticeOnce } from './src/changelog';
 
 // WebViewController global declaration for TypeScript
@@ -60,7 +62,7 @@ const APP_VERSION = (() => {
   // 兜底不再写死任何版本号，避免再次出现「清单 1.15.x / 界面 1.14.x」的假版本
   return 'v?';
 })();
-const APP_BUILD = '20261130';
+const APP_BUILD = '20261219';
 const APP_AUTHOR = 'vcncv';
 const UPSTREAM_REPO = 'https://github.com/yyhoworks/LocalDNS';
 
@@ -85,6 +87,26 @@ function LocalDnsApp() {
   // Server state
   const [isRunning, setIsRunning] = useState<boolean>(server.getIsRunning());
   const [port, setPort] = useState<number>(server.getPort());
+
+  // 后台保活模式（音频 / 位置 / 音频+位置）与实时守护状态
+  const [keepAliveMode, setKeepAliveModeState] = useState<string>(ProcessGuardian.get().getKeepAliveMode());
+  const [guardianStatus, setGuardianStatus] = useState<any>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const refresh = async () => {
+      try {
+        const s = await ProcessGuardian.get().getStatus();
+        if (alive) setGuardianStatus(s);
+      } catch {}
+    };
+    void refresh();
+    const timer = setInterval(refresh, 5000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   // Stats state
   const [stats, setStats] = useState(AuditManager.get().getStats());
@@ -336,7 +358,9 @@ function LocalDnsApp() {
             <VStack alignment="leading">
               <Text bold>{isRunning ? 'LocalDNS 服务运行中' : 'LocalDNS 服务已暂停'}</Text>
               <Text font="caption" foregroundStyle="secondaryLabel">
-                控制台: {port} · DoH: 9443 · {isRunning ? '后台保活: 持续运行' : '后台保活: 已挂起'}
+                控制台: {port} · DoH: 9443 · 后台保活: {isRunning
+                  ? `${keepAliveModeLabel(keepAliveMode as KeepAliveMode)} · ${guardianStatus?.keeperActive ? '活跃' : `未激活(${guardianStatus?.keeperStatus ?? '检测中'})`}`
+                  : '已挂起'}
               </Text>
             </VStack>
             <Spacer />
@@ -345,6 +369,32 @@ function LocalDnsApp() {
               action={handleToggleServer}
             />
           </HStack>
+
+          <Picker
+            title="后台保活模式"
+            pickerStyle="menu"
+            value={keepAliveMode}
+            onChanged={(value) => {
+              const mode = value as KeepAliveMode;
+              setKeepAliveModeState(mode);
+              ProcessGuardian.get().setKeepAliveMode(mode);
+              setStatusMessage(
+                mode === 'location' || mode === 'audioAndLocation'
+                  ? `后台保活已切换为「${keepAliveModeLabel(mode)}」，请确认系统定位权限为「始终」`
+                  : `后台保活已切换为「${keepAliveModeLabel(mode)}」`
+              );
+            }}
+          >
+            <Text tag="audio">音频（默认）</Text>
+            <Text tag="location">位置（定位，抗音频打断）</Text>
+            <Text tag="audioAndLocation">音频 + 位置（双保险）</Text>
+          </Picker>
+
+          {guardianStatus?.lastFailure ? (
+            <Text font="caption" foregroundStyle="#f59e0b">
+              保活异常: {guardianStatus.lastFailure}
+            </Text>
+          ) : null}
 
           <Button
             title="打开玻璃质感 Web 控制台"

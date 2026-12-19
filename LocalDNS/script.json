@@ -12,14 +12,14 @@
     "en" : ""
   },
   "iconImage" : "",
-  "version" : "1.15.47",
+  "version" : "1.15.48",
   "permissions" : null,
   "color" : "#6366f1",
   "contributors" : [
 
   ],
   "icon" : "shield.lefthalf.filled",
-  "description" : "本地 DNS 与安全服务系统，v1.15.47 完成 Egern 第二三批兼容：HTTP 抓包声明映射 Surge HTTP Capture API；ctx.ssh 本地桥接 Scripting SSHClient（回环+令牌鉴权、exec/SFTP）；Egern widgets 小组件渲染（widget.tsx + /api/v1/egern/widget/render 沙箱 + DSL 渲染与快照）；模块 env 精确优先级与适配器 v3；构建号 20261217。",
+  "description" : "本地 DNS 与安全服务系统，v1.15.48 修复位置后台保活不生效：守护巡检改按 requestedMode/activeModes/modeStates 判定并支持音频/位置/音频+位置模式与宿主模式采纳，位置模式前台申请定位权限并暴露失败原因；构建号 20261219。", 
   "remoteResource" : null,
   "remoteDefinitionId" : null,
   "entry" : "index.tsx",

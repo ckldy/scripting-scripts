@@ -877,10 +877,14 @@
         try {
           var r = await fetch('/api/v1/guardian/status');
           var d = await r.json();
+          var modeLabels = { audio: '音频', location: '位置', audioAndLocation: '音频 + 位置' };
+          var modeLabel = modeLabels[d.keepAliveMode] || d.keepAliveMode || '未知';
           var tip = [
             '🛡 LocalDNS 进程守护健康报告',
             '• 看门狗状态: ' + (d.enabled ? '已激活 (每 6 秒巡检)' : '已停用'),
-            '• 系统后台保活: ' + (d.keeperActive ? '运行中 (' + d.keeperStatus + ')' : '未激活'),
+            '• 后台保活模式: ' + modeLabel + (d.requestedMode ? ' · 实际请求: ' + d.requestedMode : ''),
+            '• 系统后台保活: ' + (d.keeperActive ? '运行中 (' + d.keeperStatus + ')' : '未激活 (' + d.keeperStatus + ')'),
+            '• 最近失败: ' + (d.lastFailure || '无'),
             '• 异常自愈复活: ' + d.autoHealedCount + ' 次',
             '• 持续运行时间: ' + Math.floor(d.uptimeSeconds / 60) + ' 分钟',
             '• 服务监听端口: ' + d.serverPort

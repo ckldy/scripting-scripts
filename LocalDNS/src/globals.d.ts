@@ -57,16 +57,32 @@ declare namespace Script {
   function onResume(callback: (details: any) => void): () => void;
 }
 declare namespace BackgroundKeeper {
+  type Resource = 'audio' | 'location';
+  type Mode = Resource | 'audioAndLocation';
+  interface ResourceState {
+    status: 'idle' | 'starting' | 'active' | 'interrupted' | 'unavailable';
+    lastFailure: string | null;
+  }
   interface State {
     status: "idle" | "active" | "interrupted" | "inactive";
     isActive: boolean;
     requested: boolean;
     lastFailure: string | null;
+    requestedMode: Mode | null;
+    activeModes: Resource[];
+    modeStates: Record<Resource, ResourceState>;
   }
   const isActive: Promise<boolean>;
   function getState(): Promise<State>;
-  function keepAlive(): Promise<boolean>;
+  function keepAlive(mode?: Mode): Promise<boolean>;
   function stopKeepAlive(): Promise<void>;
+}
+
+declare namespace Location {
+  function startUpdatingLocation(options?: {
+    requestAlwaysAuthorization?: boolean;
+  }): Promise<{ mode: 'always' | 'whenInUse' }>;
+  function stopUpdatingLocation(): void;
 }
 declare namespace Path {
   function join(...paths: string[]): string;

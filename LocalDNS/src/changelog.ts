@@ -25,6 +25,15 @@ export const UPDATE_NOTICE_SEEN_KEY = 'localdns_update_notice_seen_version';
 /** 新的在前；只有 version 与当前版本一致的那一条会被展示 */
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.15.48',
+    build: '20261219',
+    items: [
+      '修复位置后台保活不生效仍被系统挂起/终止：守护巡检改按本脚本 requestedMode / activeModes / modeStates 判定活性，不再用 App 级音频状态误判后每 6 秒用默认 audio 覆盖位置请求',
+      '后台保活模式可在原生界面选择（音频 / 位置 / 音频 + 位置）并持久化；未显式选择时自动采用宿主当前模式，避免启动时覆盖宿主里选的位置',
+      '位置模式自动在前台申请定位权限，并在原生状态与 Web 守护徽章显示实际模式、资源状态与失败原因（权限需在系统设置定位服务中设为「始终」）',
+    ],
+  },
+  {
     version: '1.15.47',
     build: '20261217',
     items: [
