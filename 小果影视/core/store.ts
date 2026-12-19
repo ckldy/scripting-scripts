@@ -102,7 +102,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   dockOpacity: 0.85,
   dockAutoCollapse: true,
   termsAcceptedVersion: 0,
-  activeSourceId: "jsexample",
+  activeSourceId: "hongguo",
   recentSearches: [],
 }
 
@@ -226,6 +226,8 @@ export class AppStore {
       const merged: AppSettings = { ...DEFAULT_SETTINGS, ...savedSettings }
       merged.dramaSkips = sanitizeDramaSkips(merged.dramaSkips)
       merged.danmakuBlockEnabled = merged.danmakuBlockEnabled !== false
+      // 旧版本默认源是 jsexample，升级后迁移到内置红果默认源；用户手动选择的其他源保持不变
+      if (merged.activeSourceId === "jsexample") merged.activeSourceId = "hongguo"
       this.settings = merged
     }
     const cachedSync = Storage.get<{ profile?: string; etag?: string; fingerprint?: string }>(WEBDAV_SYNC_CACHE_KEY)

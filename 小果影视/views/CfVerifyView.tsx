@@ -24,11 +24,17 @@ export interface CfVerifyViewProps {
   onResult: (result: CfVerifyResult | null) => void
 }
 
+function isChallengeTitle(value: string | null | undefined): boolean {
+  return /Just a moment|请稍候|Attention Required|正在进行安全验证/i.test((value || "").trim())
+}
+
 function isChallengeHtml(title: string | null | undefined, html: string): boolean {
-  const t = (title || "").trim()
-  if (/Just a moment|请稍候|Attention Required/i.test(t)) return true
-  const head = html.slice(0, 8192)
-  return /cf-challenge|__cf_chl|challenge-platform|challenges\.cloudflare\.com\/turnstile|正在进行安全验证/i.test(
+  if (isChallengeTitle(title)) return true
+  const head = html.slice(0, 16384)
+  const docTitle = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(head)
+  if (docTitle && isChallengeTitle(docTitle[1])) return true
+  // 正常页面也会被 Cloudflare 注入 challenge-platform / turnstile 脚本，不能作为挑战页依据
+  return /window\._cf_chl_opt\b|id=["'](?:cf-)?challenge-(?:form|running|stage)["']|name=["']cf-chl-/i.test(
     head
   )
 }

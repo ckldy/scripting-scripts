@@ -13,7 +13,7 @@
 - **模块化 JS 站源生态兼容**：
   - 内置纯 JS AST 同步转异步引擎（`acorn`），自动将标准 `guoapp` 同步 CommonJS 模块转换为支持 `async/await` 的等价脚本；
   - 完整实现 `host` 加密与网络运行时（MD5/SHA256/SHA512、AES-CBC/GCM、HKDF-SHA256、NIST P-256 ECDH、gzip/gunzip、HTML 解析、`preserveIntegers`）；
-  - 支持从 `guoapp-modules/index` 在线商店安装（SHA-256 校验）、本地 `.zip` 导入（`Archive.extractZip` 限制解压大小与条目）以及 HTTPS 远程地址安装，内置离线 `jsexample` 演示模块。
+  - 支持从 `guoapp-modules/index` 在线商店安装（SHA-256 校验）、本地 `.zip` 导入（`Archive.extractZip` 限制解压大小与条目）以及 HTTPS 远程地址安装，内置离线 `jsexample` 演示模块与红果站源（默认源）。
 - **追剧、记录与云同步**：
   - 支持追剧收藏与批量检查更新、按「今天 / 昨天 / 更早」分组的观看记录与续播进度记忆、WebDAV 云同步（压缩备份 + ETag/指纹条件同步 + 冲突合并）与本地 JSON 备份导出/恢复。
 - **安全审计加固**：
@@ -22,6 +22,13 @@
   - 禁用证书校验绕过（无 `InsecureSkipVerify`），远程导入强制 HTTPS，WebDAV 密码隔离保存于系统 **Keychain**。
 
 ## 更新日志
+
+### v1.0.16（内置红果默认源 · CENC 解密 · 弹幕分页）
+- **内置红果站源**：打包内置已修复的红果模块 `v1.0.13`（含 `forEach` 异步兼容与设备状态持久化）；首次启动自动安装，旧版内置红果自动升级，用户主动卸载后不强制恢复；
+- **默认源**：新安装默认使用红果源；旧版本仍为默认 `jsexample` 时自动迁移到红果，用户手动选择的其他源保持不变；
+- **红果 CENC 播放**：`streamProxy` 移植上游 MP4 CENC 解析与 AES-CTR 解密，支持 `Range/206` 流式解密并重写 `encv → hvc1`，解决红果加密视频无法播放；
+- **红果弹幕**：`moduleManager.danmaku` 兼容红果分页对象并按视频时长自动翻页汇总；播放器传递 `durationMs`，修复红果弹幕为空；
+- **红果设备注册**：模块设备状态改用持久化存储，重启复用设备号；注册失败退避由 10 分钟缩短为 60 秒。
 
 ### v1.0.15（播放器快进/拖动恢复与功能菜单修复）
 - **解码后端选择**：HLS 流不再首选 `native+hardware`（实测该路径会 30 秒 TLS/准备超时，再回退 auto），统一走 `auto`（无自定义请求头时系统硬解）失败再回退原生；在线 MP4/M4V/MOV 优先 `system` 后端（实测 seek 约 100~140ms，对比 native 约 5.6~5.9 秒）；本地文件/特殊封装仍保留 native 硬件解码；`system` 模式失败自动回退。

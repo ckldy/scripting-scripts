@@ -6,6 +6,7 @@ import { transformSyncModuleToAsync } from "./asyncifier"
 import { ModuleHostRuntime } from "./hostBridge"
 import { dynamicHostPolicyFingerprint, validateDynamicHostsManifest } from "./dynamicHosts"
 import { hostMatchesAllowlist, isValidModuleId, isValidSha256Hex, validateExternalHttpUrl } from "./security"
+import { BUNDLED_HONGGUO_CODE, BUNDLED_HONGGUO_MANIFEST } from "./bundledHongguo"
 import type {
   Category,
   CoverDecryptRule,
@@ -39,6 +40,27 @@ const MODULE_FILE_PATTERNS = [
 const MAX_MANIFEST_BYTES = 64 * 1024
 const MAX_ENTRY_BYTES = 4 * 1024 * 1024
 const MAX_ZIP_BYTES = 8 * 1024 * 1024
+const BUNDLED_MODULE_IDS = new Set(["jsexample", "hongguo"])
+
+function isBundledModuleId(id: string): boolean {
+  return BUNDLED_MODULE_IDS.has(id)
+}
+
+function compareModuleVersions(left: string, right: string): number {
+  const parse = (value: string): number[] | null => {
+    const parts = String(value || "").split(".")
+    if (parts.length !== 3) return null
+    const numbers = parts.map((part) => Number(part))
+    return numbers.every((n) => Number.isInteger(n) && n >= 0) ? numbers : null
+  }
+  const a = parse(left)
+  const b = parse(right)
+  if (!a || !b) return left === right ? 0 : 1
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i]
+  }
+  return 0
+}
 
 const BUNDLED_JSEXAMPLE_MANIFEST: ModuleManifest = {
   id: "jsexample",
@@ -192,17 +214,35 @@ export class ModuleManager {
 
   private async ensureBundledSeeded(): Promise<void> {
     const removed = this.removedBundledSet()
-    if (removed.has("jsexample")) return
-    const dir = `${this.modulesRoot()}/jsexample`
+    await this.seedBundledModule("jsexample", BUNDLED_JSEXAMPLE_MANIFEST, BUNDLED_JSEXAMPLE_CODE, removed, false)
+    await this.seedBundledModule("hongguo", BUNDLED_HONGGUO_MANIFEST, BUNDLED_HONGGUO_CODE, removed, true)
+  }
+
+  private async seedBundledModule(
+    id: string,
+    manifest: ModuleManifest,
+    code: string,
+    removed: Set<string>,
+    upgrade: boolean
+  ): Promise<void> {
+    if (removed.has(id)) return
+    const dir = `${this.modulesRoot()}/${id}`
     const manifestPath = `${dir}/manifest.json`
     const entryPath = `${dir}/main.js`
-    if (!(await FileManager.exists(manifestPath)) || !(await FileManager.exists(entryPath))) {
-      if (!(await FileManager.exists(dir))) {
-        await FileManager.createDirectory(dir, true)
-      }
-      await FileManager.writeAsString(manifestPath, JSON.stringify(BUNDLED_JSEXAMPLE_MANIFEST, null, 2))
-      await FileManager.writeAsString(entryPath, BUNDLED_JSEXAMPLE_CODE)
+    const manifestExists = await FileManager.exists(manifestPath)
+    const entryExists = await FileManager.exists(entryPath)
+    if (manifestExists && entryExists) {
+      if (!upgrade) return
+      try {
+        const current = JSON.parse(await FileManager.readAsString(manifestPath)) as ModuleManifest
+        if (compareModuleVersions(String(current.version || "0.0.0"), String(manifest.version || "0.0.0")) >= 0) return
+      } catch {}
     }
+    if (!(await FileManager.exists(dir))) {
+      await FileManager.createDirectory(dir, true)
+    }
+    await FileManager.writeAsString(manifestPath, JSON.stringify(manifest, null, 2))
+    await FileManager.writeAsString(entryPath, code)
   }
 
   validateManifest(rawText: string): ModuleManifest {
@@ -402,7 +442,7 @@ export class ModuleManager {
         id: manifest.id,
         manifest,
         enabled,
-        bundled: manifest.id === "jsexample",
+        bundled: isBundledModuleId(manifest.id),
         path,
       },
       exports: moduleObj.exports,
@@ -450,7 +490,7 @@ export class ModuleManager {
               hosts: [],
             },
             enabled: false,
-            bundled: name === "jsexample",
+            bundled: isBundledModuleId(name),
             path: dir,
             error: msg,
           },
@@ -518,9 +558,9 @@ export class ModuleManager {
     const disabled = this.disabledSet()
     disabled.delete(id)
     this.saveDisabledSet(disabled)
-    if (id === "jsexample") {
+    if (isBundledModuleId(id)) {
       const removed = this.removedBundledSet()
-      removed.add("jsexample")
+      removed.add(id)
       this.saveRemovedBundledSet(removed)
     }
     this.notifyChanged()
@@ -548,9 +588,9 @@ export class ModuleManager {
       }
     }
 
-    if (manifest.id === "jsexample") {
+    if (isBundledModuleId(manifest.id)) {
       const removed = this.removedBundledSet()
-      removed.delete("jsexample")
+      removed.delete(manifest.id)
       this.saveRemovedBundledSet(removed)
     }
     await this.reloadAll()
@@ -934,7 +974,8 @@ export class ModuleManager {
     drama: Drama,
     chapter: DramaDetailResult["chapters"][number],
     index: number,
-    total: number
+    total: number,
+    durationMs?: number
   ): Promise<DanmakuCommentItem[]> {
     if (!this.hasCapability(id, "danmaku")) return []
     const task = {
@@ -947,9 +988,26 @@ export class ModuleManager {
     }
     const ids = await this.invoke<{ series?: string; video?: string } | null>(id, "danmakuIds", task)
     if (!ids || !ids.video) return []
-    const comments = await this.invoke<any[]>(id, "danmaku", ids.series || "", ids.video, 0, 3600000)
-    if (!Array.isArray(comments)) return []
-    return comments
+    const maxDuration =
+      typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+        ? Math.min(Math.ceil(durationMs), 24 * 60 * 60 * 1000)
+        : 3600000
+    const rawComments: any[] = []
+    let start = 0
+    for (let page = 0; page < 64; page++) {
+      const result = await this.invoke<any>(id, "danmaku", ids.series || "", ids.video, start, maxDuration)
+      if (Array.isArray(result)) {
+        rawComments.push(...result)
+        break
+      }
+      if (!result || typeof result !== "object") break
+      if (Array.isArray(result.items)) rawComments.push(...result.items)
+      const next = typeof result.nextMs === "number" ? result.nextMs : NaN
+      if (!Number.isFinite(next) || next <= start || next >= maxDuration) break
+      start = next
+    }
+    const seen = new Set<string>()
+    return rawComments
       .map((c, idx) => ({
         id: String(c.id ?? idx),
         time: typeof c.timeMs === "number" ? c.timeMs / 1000 : Number(c.time ?? 0),
@@ -957,7 +1015,12 @@ export class ModuleManager {
         mode: (c.mode === "top" || c.mode === "bottom" || c.mode === "reverse" ? c.mode : "scroll") as DanmakuCommentItem["mode"],
         color: typeof c.color === "string" ? c.color : "#FFFFFF",
       }))
-      .filter((c) => c.text.length > 0 && Number.isFinite(c.time))
+      .filter((c) => {
+        if (c.text.length === 0 || !Number.isFinite(c.time)) return false
+        if (seen.has(c.id)) return false
+        seen.add(c.id)
+        return true
+      })
   }
 
   getMediaAuthProvider(id: string) {

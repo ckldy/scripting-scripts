@@ -22,6 +22,9 @@ interface StreamSession {
   referer: string
   headers: Record<string, string>
   hlsKey?: Uint8Array
+  cencKey?: Uint8Array
+  cencLayout?: CencLayout
+  cencLayoutAddress?: string
   assets: Map<string, StreamAsset>
   lastUsed: number
   mediaAuthProvider?: (address: string, referer: string) => Promise<{ header: string; value: string } | null>
@@ -38,6 +41,282 @@ function decodeKeyBytes(raw: MediaResult["hlsKey"]): Uint8Array | undefined {
     return new Uint8Array(Buffer.from(clean, "base64"))
   }
   return undefined
+}
+
+interface CencMp4Box {
+  kind: string
+  start: number
+  body: number
+  end: number
+}
+
+interface CencSample {
+  offset: number
+  size: number
+  iv: Uint8Array
+  spans: number[]
+}
+
+interface CencLayout {
+  key: Uint8Array
+  start: number
+  moov: Uint8Array
+  total: number
+  samples: CencSample[]
+}
+
+const CENC_LAYOUT_ERROR = "加密视频的文件结构无法识别"
+
+function cencReadU32(data: Uint8Array, pos: number): number {
+  return ((data[pos] << 24) | (data[pos + 1] << 16) | (data[pos + 2] << 8) | data[pos + 3]) >>> 0
+}
+
+function cencReadU64(data: Uint8Array, pos: number): number {
+  return cencReadU32(data, pos) * 4294967296 + cencReadU32(data, pos + 4)
+}
+
+function cencMp4Boxes(data: Uint8Array, start: number, end: number): CencMp4Box[] {
+  const boxes: CencMp4Box[] = []
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength)
+  let p = start
+  while (p < end) {
+    if (end - p < 8) throw new Error(CENC_LAYOUT_ERROR)
+    let size = dv.getUint32(p, false)
+    let head = 8
+    if (size === 1) {
+      if (end - p < 16) throw new Error(CENC_LAYOUT_ERROR)
+      const hi = dv.getUint32(p + 8, false)
+      const lo = dv.getUint32(p + 12, false)
+      size = hi * 4294967296 + lo
+      head = 16
+    } else if (size === 0) {
+      size = end - p
+    }
+    if (size < head || size > end - p) throw new Error(CENC_LAYOUT_ERROR)
+    const kind = String.fromCharCode(data[p + 4], data[p + 5], data[p + 6], data[p + 7])
+    boxes.push({ kind, start: p, body: p + head, end: p + size })
+    p += size
+  }
+  return boxes
+}
+
+function cencMp4Child(data: Uint8Array, start: number, end: number, kind: string): CencMp4Box | null {
+  try {
+    for (const box of cencMp4Boxes(data, start, end)) {
+      if (box.kind === kind) return box
+    }
+  } catch {}
+  return null
+}
+
+function cencMp4Table(data: Uint8Array, box: CencMp4Box, skip: number, width: number): { rows: Uint8Array; count: number } {
+  if (box.end - box.body < skip + 4) throw new Error(CENC_LAYOUT_ERROR)
+  const count = cencReadU32(data, box.body + skip)
+  const rows = data.subarray(box.body + skip + 4, box.end)
+  if (width > 0 && count > Math.floor(rows.length / width)) throw new Error(CENC_LAYOUT_ERROR)
+  return { rows, count }
+}
+
+function cencTrackSamples(moov: Uint8Array, track: CencMp4Box): CencSample[] {
+  let table = track
+  for (const kind of ["mdia", "minf", "stbl"]) {
+    const child = cencMp4Child(moov, table.body, table.end, kind)
+    if (!child) throw new Error(CENC_LAYOUT_ERROR)
+    table = child
+  }
+  const description = cencMp4Child(moov, table.body, table.end, "stsd")
+  if (!description || description.end - description.body < 8) throw new Error(CENC_LAYOUT_ERROR)
+  const entries = cencMp4Boxes(moov, description.body + 8, description.end)
+  if (entries.length === 0) throw new Error(CENC_LAYOUT_ERROR)
+  const entry = entries[0]
+  const fixed = entry.kind === "encv" ? 78 : entry.kind === "enca" ? 28 : 0
+  if (fixed === 0) return []
+  if (entries.length !== 1 || entry.end - entry.body < fixed) throw new Error(CENC_LAYOUT_ERROR)
+  const protection = cencMp4Child(moov, entry.body + fixed, entry.end, "sinf")
+  if (!protection) throw new Error(CENC_LAYOUT_ERROR)
+  const format = cencMp4Child(moov, protection.body, protection.end, "frma")
+  const scheme = cencMp4Child(moov, protection.body, protection.end, "schm")
+  const information = cencMp4Child(moov, protection.body, protection.end, "schi")
+  if (!format || !scheme || !information || format.end - format.body < 4 || scheme.end - scheme.body < 8) {
+    throw new Error(CENC_LAYOUT_ERROR)
+  }
+  const schemeType = String.fromCharCode(
+    moov[scheme.body + 4],
+    moov[scheme.body + 5],
+    moov[scheme.body + 6],
+    moov[scheme.body + 7]
+  )
+  if (schemeType !== "cenc") throw new Error(`视频用了暂不支持的加密方式 ${schemeType}`)
+  const encryption = cencMp4Child(moov, information.body, information.end, "tenc")
+  if (!encryption || encryption.end - encryption.body < 24) throw new Error(CENC_LAYOUT_ERROR)
+  const vector = moov[encryption.body + 7]
+  if (vector !== 8 && vector !== 16) throw new Error(CENC_LAYOUT_ERROR)
+
+  const boxes: Record<string, CencMp4Box> = {}
+  for (const child of cencMp4Boxes(moov, table.body, table.end)) boxes[child.kind] = child
+  const sizes = boxes["stsz"]
+  const runs = boxes["stsc"]
+  const auxiliary = boxes["senc"]
+  if (!sizes || !runs || !auxiliary || sizes.end - sizes.body < 12 || auxiliary.end - auxiliary.body < 8) {
+    throw new Error(CENC_LAYOUT_ERROR)
+  }
+  const uniform = cencReadU32(moov, sizes.body + 4)
+  const sizeTable = cencMp4Table(moov, sizes, 8, 0)
+  if (uniform === 0 && sizeTable.count > Math.floor(sizeTable.rows.length / 4)) throw new Error(CENC_LAYOUT_ERROR)
+  const runTable = cencMp4Table(moov, runs, 4, 12)
+  let offsetBox: CencMp4Box | undefined = boxes["stco"]
+  let wide = 4
+  if (boxes["co64"]) {
+    offsetBox = boxes["co64"]
+    wide = 8
+  }
+  if (!offsetBox) throw new Error(CENC_LAYOUT_ERROR)
+  const offsetTable = cencMp4Table(moov, offsetBox, 4, wide)
+  const subsamples = (moov[auxiliary.body + 3] & 2) !== 0
+  const auxTable = cencMp4Table(moov, auxiliary, 4, 0)
+  if (auxTable.count !== sizeTable.count) throw new Error(CENC_LAYOUT_ERROR)
+
+  const samples: CencSample[] = []
+  const auxRows = auxTable.rows
+  let auxPos = 0
+  let run = 0
+  for (let chunk = 0; chunk < offsetTable.count && samples.length < sizeTable.count; chunk++) {
+    while (run + 1 < runTable.count && cencReadU32(runTable.rows, (run + 1) * 12) <= chunk + 1) run++
+    if (runTable.count === 0) throw new Error(CENC_LAYOUT_ERROR)
+    let offset = wide === 8 ? cencReadU64(offsetTable.rows, chunk * 8) : cencReadU32(offsetTable.rows, chunk * 4)
+    const samplesInChunk = cencReadU32(runTable.rows, run * 12 + 4)
+    for (let j = 0; j < samplesInChunk; j++) {
+      if (samples.length === sizeTable.count) break
+      const sampleSize = uniform === 0 ? cencReadU32(sizeTable.rows, samples.length * 4) : uniform
+      if (auxRows.length - auxPos < vector) throw new Error(CENC_LAYOUT_ERROR)
+      const iv = new Uint8Array(16)
+      iv.set(auxRows.subarray(auxPos, auxPos + vector), 0)
+      auxPos += vector
+      const spans: number[] = []
+      if (subsamples) {
+        if (auxRows.length - auxPos < 2) throw new Error(CENC_LAYOUT_ERROR)
+        const spanCount = (auxRows[auxPos] << 8) | auxRows[auxPos + 1]
+        auxPos += 2
+        if (auxRows.length - auxPos < spanCount * 6) throw new Error(CENC_LAYOUT_ERROR)
+        for (let s = 0; s < spanCount; s++) {
+          const clear = (auxRows[auxPos] << 8) | auxRows[auxPos + 1]
+          const protectedLen = cencReadU32(auxRows, auxPos + 2)
+          auxPos += 6
+          spans.push(clear, protectedLen)
+        }
+      } else {
+        spans.push(0, sampleSize)
+      }
+      samples.push({ offset, size: sampleSize, iv, spans })
+      offset += sampleSize
+    }
+  }
+  if (samples.length !== sizeTable.count) throw new Error(CENC_LAYOUT_ERROR)
+
+  const formatKind = moov.slice(format.body, format.body + 4)
+  moov.set(formatKind, entry.start + 4)
+  for (const kind of ["senc", "saiz", "saio"]) {
+    const box = boxes[kind]
+    if (box) moov.set(Buffer.from("free", "ascii"), box.start + 4)
+  }
+  moov.set(Buffer.from("free", "ascii"), protection.start + 4)
+  return samples
+}
+
+function newCencLayout(moov: Uint8Array, start: number, total: number, key: Uint8Array): CencLayout {
+  if (key.length !== 16 && key.length !== 24 && key.length !== 32) throw new Error("视频解密密钥无效")
+  const boxes = cencMp4Boxes(moov, 0, moov.length)
+  if (boxes.length !== 1 || boxes[0].kind !== "moov") throw new Error(CENC_LAYOUT_ERROR)
+  const tracks = cencMp4Boxes(moov, boxes[0].body, boxes[0].end)
+  const samples: CencSample[] = []
+  for (const track of tracks) {
+    if (track.kind !== "trak") continue
+    samples.push(...cencTrackSamples(moov, track))
+  }
+  samples.sort((a, b) => a.offset - b.offset)
+  return { key, start, moov: moov.slice(), total, samples }
+}
+
+function cencAddCounter(counter: Uint8Array, blocks: number): void {
+  let carry = blocks
+  for (let i = 15; i >= 0 && carry > 0; i--) {
+    const value = counter[i] + (carry % 256)
+    counter[i] = value & 0xff
+    carry = Math.floor(carry / 256) + (value > 255 ? 1 : 0)
+  }
+}
+
+function cencKeystream(layout: CencLayout, sample: CencSample, position: number, data: Uint8Array): void {
+  const counter = new Uint8Array(16)
+  counter.set(sample.iv)
+  cencAddCounter(counter, Math.floor(position / 16))
+  const algorithm = layout.key.length === 16 ? "aes-128-ctr" : layout.key.length === 24 ? "aes-192-ctr" : "aes-256-ctr"
+  const cipher = crypto.createCipheriv(algorithm, layout.key, counter)
+  const skip = position % 16
+  if (skip > 0) cipher.update(new Uint8Array(skip))
+  const out = cipher.update(data)
+  data.set(out)
+  cipher.final()
+}
+
+function applyCencLayout(layout: CencLayout, offset: number, data: Uint8Array): void {
+  const end = offset + data.length
+  const moovStart = layout.start
+  const moovEnd = layout.start + layout.moov.length
+  const low = Math.max(offset, moovStart)
+  const high = Math.min(end, moovEnd)
+  if (low < high) {
+    data.set(layout.moov.subarray(low - moovStart, high - moovStart), low - offset)
+  }
+  let lo = 0
+  let hi = layout.samples.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    const sample = layout.samples[mid]
+    if (sample.offset + sample.size > offset) hi = mid
+    else lo = mid + 1
+  }
+  for (let index = lo; index < layout.samples.length; index++) {
+    const sample = layout.samples[index]
+    if (sample.offset >= end) break
+    let position = sample.offset
+    let protectedOffset = 0
+    for (let span = 0; span + 1 < sample.spans.length; span += 2) {
+      position += sample.spans[span]
+      const length = sample.spans[span + 1]
+      const spanLow = Math.max(offset, position)
+      const spanHigh = Math.min(end, position + length)
+      if (spanLow < spanHigh) {
+        const slice = data.subarray(spanLow - offset, spanHigh - offset)
+        cencKeystream(layout, sample, protectedOffset + (spanLow - position), slice)
+      }
+      position += length
+      protectedOffset += length
+    }
+  }
+}
+
+function parseCencRange(header: string, total: number): [number, number] | null {
+  if (!header) return [0, total - 1]
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim())
+  if (!match) return null
+  const first = match[1]
+  const last = match[2]
+  if (first === "" && last === "") return null
+  if (first === "") {
+    const suffix = Number(last)
+    if (!Number.isFinite(suffix) || suffix <= 0) return null
+    return [Math.max(0, total - suffix), total - 1]
+  }
+  const start = Number(first)
+  if (!Number.isFinite(start) || start < 0 || start >= total) return null
+  let end = total - 1
+  if (last !== "") {
+    end = Number(last)
+    if (!Number.isFinite(end) || end < start) return null
+    end = Math.min(end, total - 1)
+  }
+  return [start, end]
 }
 
 const MOBILE_UA =
@@ -618,6 +897,7 @@ export class LocalStreamProxy {
   needsProxy(media: MediaResult, hasMediaAuth: boolean): boolean {
     if (media.playlist && media.playlist.trim()) return true
     if (media.hlsKey) return true
+    if (media.cencKey) return true
     if (hasMediaAuth) return true
     if (media.credentials?.cookie || media.credentials?.origin || media.credentials?.referer || media.credentials?.userAgent) {
       return true
@@ -678,6 +958,7 @@ export class LocalStreamProxy {
       referer,
       headers,
       hlsKey: decodeKeyBytes(media.hlsKey),
+      cencKey: decodeKeyBytes(media.cencKey),
       assets: new Map(),
       lastUsed: now,
       mediaAuthProvider,
@@ -793,6 +1074,164 @@ export class LocalStreamProxy {
     return out.join("\n")
   }
 
+  private async fetchCencRange(
+    session: StreamSession,
+    asset: StreamAsset,
+    start: number,
+    end: number
+  ): Promise<{ data: Uint8Array; total: number }> {
+    const headers: Record<string, string> = {
+      ...session.headers,
+      "Accept-Encoding": "identity",
+      Range: `bytes=${start}-${end}`,
+    }
+    if (session.mediaAuthProvider) {
+      const auth = await session.mediaAuthProvider(asset.address, session.referer)
+      if (auth && auth.header && auth.value) headers[auth.header] = auth.value
+    }
+    const res = await fetchSafeWithRedirects(asset.address, "GET", headers, 300)
+    if (res.status !== 206) {
+      throw new Error(`视频服务器不支持按位置读取（HTTP ${res.status}）`)
+    }
+    const contentRange = res.headers.get("content-range") || ""
+    const match = /bytes\s+\d+-\d+\/(\d+)/i.exec(contentRange)
+    const total = match ? Number(match[1]) : 0
+    if (!match || !Number.isFinite(total) || total <= 0) throw new Error("视频服务器返回的范围信息无效")
+    const data = new Uint8Array(await res.arrayBuffer())
+    return { data, total }
+  }
+
+  private async cencLayout(session: StreamSession, asset: StreamAsset): Promise<CencLayout> {
+    if (session.cencLayout && session.cencLayoutAddress === asset.address) return session.cencLayout
+    const key = session.cencKey
+    if (!key || key.length === 0) throw new Error("缺少视频解密密钥")
+    const window = 1 << 20
+    let position = 0
+    let origin = 0
+    let total = 0
+    let data: Uint8Array = new Uint8Array(0)
+    const first = await this.fetchCencRange(session, asset, 0, window - 1)
+    data = first.data
+    total = first.total
+    for (let step = 0; step < 64; step++) {
+      if (position + 16 > origin + data.length) {
+        if (position + 16 > total) break
+        origin = position
+        const end = Math.min(origin + window - 1, total - 1)
+        data = (await this.fetchCencRange(session, asset, origin, end)).data
+      }
+      if (position + 16 > origin + data.length) break
+      const head = position - origin
+      let size = cencReadU32(data, head)
+      if (size === 1) size = cencReadU64(data, head + 8)
+      else if (size === 0) size = total - position
+      if (size < 8 || size > total - position) break
+      const kind = String.fromCharCode(data[head + 4], data[head + 5], data[head + 6], data[head + 7])
+      if (kind !== "moov") {
+        position += size
+        continue
+      }
+      if (size > 64 * 1024 * 1024) break
+      if (position + size > origin + data.length) {
+        origin = position
+        const end = Math.min(position + size - 1, total - 1)
+        data = (await this.fetchCencRange(session, asset, origin, end)).data
+      }
+      if (position + size > origin + data.length) break
+      const moov = data.slice(position - origin, position - origin + size)
+      const layout = newCencLayout(moov, position, total, key)
+      session.cencLayout = layout
+      session.cencLayoutAddress = asset.address
+      return layout
+    }
+    throw new Error(CENC_LAYOUT_ERROR)
+  }
+
+  private async handleCencRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    session: StreamSession,
+    asset: StreamAsset,
+    method: string
+  ): Promise<void> {
+    const layout = await this.cencLayout(session, asset)
+    const total = layout.total
+    const rangeHeader = typeof req.headers["range"] === "string" ? req.headers["range"] : ""
+    const range = parseCencRange(rangeHeader, total)
+    res.setHeader("Accept-Ranges", "bytes")
+    if (!range) {
+      res.statusCode = 416
+      res.setHeader("Content-Range", `bytes */${total}`)
+      res.end()
+      return
+    }
+    const [start, end] = range
+    const status = rangeHeader ? 206 : 200
+    if (method === "HEAD") {
+      res.statusCode = status
+      res.setHeader("Content-Type", "video/mp4")
+      res.setHeader("Content-Length", String(end - start + 1))
+      if (status === 206) res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`)
+      res.end()
+      return
+    }
+    const headers: Record<string, string> = {
+      ...session.headers,
+      "Accept-Encoding": "identity",
+      Range: `bytes=${start}-${end}`,
+    }
+    if (session.mediaAuthProvider) {
+      const auth = await session.mediaAuthProvider(asset.address, session.referer)
+      if (auth && auth.header && auth.value) headers[auth.header] = auth.value
+    }
+    const upstream = await fetchSafeWithRedirects(asset.address, "GET", headers, 300)
+    if (upstream.status !== 206) {
+      res.statusCode = upstream.status >= 400 ? upstream.status : 502
+      res.end()
+      return
+    }
+    res.statusCode = status
+    res.setHeader("Content-Type", "video/mp4")
+    res.setHeader("Content-Length", String(end - start + 1))
+    if (status === 206) res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`)
+    const streamBody = upstream.body
+    if (streamBody && typeof streamBody.getReader === "function") {
+      const reader = streamBody.getReader()
+      let offset = start
+      let clientClosed = false
+      const onClose = () => {
+        clientClosed = true
+        void reader.cancel().catch(() => {})
+      }
+      req.on("close", onClose)
+      res.on("close", onClose)
+      try {
+        while (!clientClosed) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value && value.byteLength > 0) {
+            const buf = new Uint8Array(value.byteLength)
+            buf.set(value)
+            applyCencLayout(layout, offset, buf)
+            offset += buf.length
+            const ok = res.write(Buffer.from(buf))
+            if (!ok && !clientClosed) {
+              await new Promise<void>((resolve) => res.once("drain", resolve))
+            }
+          }
+        }
+      } finally {
+        req.off("close", onClose)
+        res.off("close", onClose)
+        if (!res.writableEnded) res.end()
+      }
+      return
+    }
+    const buf = new Uint8Array(await upstream.arrayBuffer())
+    applyCencLayout(layout, start, buf)
+    res.end(Buffer.from(buf))
+  }
+
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     try {
       const method = (req.method || "GET").toUpperCase()
@@ -831,6 +1270,10 @@ export class LocalStreamProxy {
       }
 
       res.setHeader("Cache-Control", "no-store")
+      if (session.cencKey && session.cencKey.length > 0 && asset.kind === "media") {
+        await this.handleCencRequest(req, res, session, asset, method)
+        return
+      }
       if (asset.data && asset.data.length > 0) {
         if (asset.contentType.includes("mpegurl")) {
           const cachedBody = asset.rewritten

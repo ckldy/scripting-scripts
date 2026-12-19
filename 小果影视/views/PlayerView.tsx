@@ -94,6 +94,7 @@ function buildMediaCandidates(media: MediaResult): MediaResult[] {
       headers: item.headers ?? media.headers,
       credentials: item.credentials ?? media.credentials,
       hlsKey: item.hlsKey ?? media.hlsKey,
+      cencKey: item.cencKey ?? media.cencKey,
     })
   }
   add(media)
@@ -241,6 +242,7 @@ export function PlayerView({
   const lastSavedRef = useRef(0)
   const manualVariantRef = useRef<number | null>(null)
   const resolvedCacheRef = useRef<{ chapterId: string; candidates: MediaResult[] } | null>(null)
+  const mediaDurationMsRef = useRef(0)
   const bestProgressRef = useRef<{ index: number; posSec: number; dropConfirmed: number }>({
     index: -1,
     posSec: 0,
@@ -306,7 +308,7 @@ export function PlayerView({
   const loadDanmakuForEpisode = async (
     chapter: Chapter,
     idx: number,
-    options: { manual?: boolean; skipModule?: boolean; episodeId?: string; apiUrl?: string } = {}
+    options: { manual?: boolean; skipModule?: boolean; episodeId?: string; apiUrl?: string; durationMs?: number } = {}
   ) => {
     const seq = ++danmakuSeqRef.current
     const manual = options.manual === true
@@ -317,7 +319,15 @@ export function PlayerView({
 
     if (!options.skipModule && moduleManager.hasCapability(sourceId, "danmaku")) {
       try {
-        const comments = await moduleManager.danmaku(sourceId, drama, chapter, idx + 1, chapters.length)
+        const durationMs = options.durationMs ?? mediaDurationMsRef.current
+        const comments = await moduleManager.danmaku(
+          sourceId,
+          drama,
+          chapter,
+          idx + 1,
+          chapters.length,
+          durationMs > 0 ? durationMs : undefined
+        )
         if (seq !== danmakuSeqRef.current || !mountedRef.current) return
         if (comments.length > 0) {
           // 原生弹幕只支持文本，将红果 [表情名] 映射为 Unicode emoji
@@ -706,6 +716,7 @@ export function PlayerView({
       danmakuLoadedChapterRef.current = ""
       danmakuAttemptedChapterRef.current = ""
       danmakuSeqRef.current += 1
+      mediaDurationMsRef.current = 0
       setApiMessage(null)
       setApiLoading(false)
       streamProxy.releaseSession(proxyTokenRef.current)
@@ -729,6 +740,7 @@ export function PlayerView({
             chapters.length
           )
           if (cancelled) return
+          mediaDurationMsRef.current = typeof media.durationMs === "number" && media.durationMs > 0 ? media.durationMs : 0
           candidates = buildMediaCandidates(media)
           resolvedCacheRef.current = { chapterId: currentChapter.id, candidates }
         }
